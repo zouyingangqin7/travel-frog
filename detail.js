@@ -1,0 +1,5 @@
+{
+  "navigationBarTitleText": "我的攻略",
+  "enablePullDownRefresh": true,
+  "usingComponents": {}
+}

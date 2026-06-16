@@ -1,0 +1,156 @@
+// pages/history/history.js
+const util = require('../../utils/util');
+
+Page({
+  data: {
+    historyList: [],
+    isEmpty: true,
+    showClearConfirm: false
+  },
+
+  onShow() {
+    this.loadHistory();
+  },
+
+  /**
+   * 加载历史记录
+   */
+  loadHistory() {
+    try {
+      const history = wx.getStorageSync('guideHistory') || [];
+      // 格式化时间显示
+      const list = history.map(item => ({
+        ...item,
+        timeAgo: util.timeAgo(item.createdAt),
+        budgetLabel: util.getBudgetLabel(item.budget),
+        seasonLabel: util.getSeasonLabel(item.season),
+        seasonIcon: util.getSeasonIcon(item.season)
+      }));
+      this.setData({
+        historyList: list,
+        isEmpty: list.length === 0
+      });
+    } catch (e) {
+      console.error('加载历史记录失败:', e);
+      this.setData({ isEmpty: true });
+    }
+  },
+
+  /**
+   * 点击查看详情
+   */
+  onItemTap(e) {
+    const id = e.currentTarget.dataset.id;
+    const dest = e.currentTarget.dataset.dest;
+    wx.navigateTo({
+      url: '/pages/detail/detail?id=' + id + '&dest=' + encodeURIComponent(dest)
+    });
+  },
+
+  /**
+   * 左滑删除
+   */
+  onDelete(e) {
+    const id = e.currentTarget.dataset.id;
+    this.deleteItem(id);
+  },
+
+  /**
+   * 删除单条记录
+   */
+  deleteItem(id) {
+    wx.showModal({
+      title: '确认删除',
+      content: '确定要删除这条攻略吗？',
+      confirmColor: '#c0392b',
+      success: (res) => {
+        if (res.confirm) {
+          try {
+            let history = wx.getStorageSync('guideHistory') || [];
+            history = history.filter(item => item.id !== id);
+            wx.setStorageSync('guideHistory', history);
+            this.loadHistory();
+            wx.showToast({
+              title: '已删除',
+              icon: 'success'
+            });
+          } catch (e) {
+            wx.showToast({
+              title: '删除失败',
+              icon: 'none'
+            });
+          }
+        }
+      }
+    });
+  },
+
+  /**
+   * 显示清空确认
+   */
+  onShowClear() {
+    if (this.data.isEmpty) return;
+    this.setData({ showClearConfirm: true });
+  },
+
+  /**
+   * 取消清空
+   */
+  onCancelClear() {
+    this.setData({ showClearConfirm: false });
+  },
+
+  /**
+   * 确认清空全部
+   */
+  onConfirmClear() {
+    wx.showModal({
+      title: '确认清空',
+      content: '确定要清空所有攻略记录吗？此操作不可恢复。',
+      confirmColor: '#c0392b',
+      success: (res) => {
+        if (res.confirm) {
+          wx.setStorageSync('guideHistory', []);
+          this.setData({
+            historyList: [],
+            isEmpty: true,
+            showClearConfirm: false
+          });
+          wx.showToast({
+            title: '已清空',
+            icon: 'success'
+          });
+        } else {
+          this.setData({ showClearConfirm: false });
+        }
+      }
+    });
+  },
+
+  /**
+   * 去生成攻略
+   */
+  onGoGenerate() {
+    wx.navigateTo({
+      url: '/pages/generate/generate'
+    });
+  },
+
+  /**
+   * 下拉刷新
+   */
+  onPullDownRefresh() {
+    this.loadHistory();
+    wx.stopPullDownRefresh();
+  },
+
+  /**
+   * 分享
+   */
+  onShareAppMessage() {
+    return {
+      title: '我的AI旅行攻略合集',
+      path: '/pages/index/index'
+    };
+  }
+});

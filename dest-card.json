@@ -1,0 +1,17 @@
+<!--components/budget-picker/budget-picker.wxml-->
+<view class="budget-picker">
+  <view
+    wx:for="{{options}}"
+    wx:key="key"
+    class="budget-item {{value === item.key ? 'active' : ''}}"
+    data-key="{{item.key}}"
+    bind:tap="onSelect"
+  >
+    <view class="budget-icon">{{item.icon}}</view>
+    <view class="budget-info">
+      <view class="budget-label">{{item.label}}</view>
+      <view class="budget-desc">{{item.desc}}</view>
+    </view>
+    <view class="budget-check" wx:if="{{value === item.key}}">✓</view>
+  </view>
+</view>

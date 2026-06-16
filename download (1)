@@ -1,0 +1,29 @@
+// components/season-picker/season-picker.js
+Component({
+  properties: {
+    // 当前选中的季节
+    value: {
+      type: String,
+      value: ''
+    }
+  },
+
+  data: {
+    options: [
+      { key: 'spring', label: '春', icon: '🌸', fullLabel: '春季' },
+      { key: 'summer', label: '夏', icon: '☀️', fullLabel: '夏季' },
+      { key: 'autumn', label: '秋', icon: '🍂', fullLabel: '秋季' },
+      { key: 'winter', label: '冬', icon: '❄️', fullLabel: '冬季' }
+    ]
+  },
+
+  methods: {
+    onSelect(e) {
+      const key = e.currentTarget.dataset.key;
+      // 支持取消选择
+      const newValue = this.data.value === key ? '' : key;
+      this.setData({ value: newValue });
+      this.triggerEvent('change', { value: newValue });
+    }
+  }
+});

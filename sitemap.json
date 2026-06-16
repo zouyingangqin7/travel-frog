@@ -1,0 +1,7 @@
+{
+  "navigationBarTitleText": "AI旅行攻略",
+  "enablePullDownRefresh": true,
+  "usingComponents": {
+    "dest-card": "/components/dest-card/dest-card"
+  }
+}

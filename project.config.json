@@ -1,0 +1,15 @@
+<!--components/season-picker/season-picker.wxml-->
+<view class="season-picker">
+  <view
+    wx:for="{{options}}"
+    wx:key="key"
+    class="season-item {{value === item.key ? 'active' : ''}}"
+    data-key="{{item.key}}"
+    bind:tap="onSelect"
+  >
+    <view class="season-circle">
+      <text class="season-icon">{{item.icon}}</text>
+    </view>
+    <text class="season-label">{{item.label}}</text>
+  </view>
+</view>

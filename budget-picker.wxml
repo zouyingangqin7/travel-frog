@@ -1,0 +1,1682 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+旅行攻略生成器 - Flask 后端服务
+提供 POST /api/generate 接口，联网搜索真实旅游信息并生成精美攻略HTML
+"""
+
+import json
+import re
+import time
+import html
+import sqlite3
+import threading
+import os
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from flask import Flask, request, jsonify, send_from_directory
+from flask_cors import CORS
+import requests
+from dotenv import load_dotenv
+
+load_dotenv()  # 从.env文件加载配置
+
+# ============================================================
+# 配置常量
+# ============================================================
+CORS_ORIGINS = ["http://localhost:8091", "http://127.0.0.1:8091"]
+SERVER_PORT = 5000
+SERVER_HOST = "0.0.0.0"
+DEBUG_MODE = False
+SEARCH_TIMEOUT = 10          # 单次搜索超时（秒）
+TOTAL_SEARCH_TIMEOUT = 15   # 并发搜索总超时（秒）
+MAX_CONTENT_LENGTH = 1 * 1024 * 1024  # 请求大小限制 1MB
+RATE_LIMIT_MAX = 10          # 每分钟最大请求数
+RATE_LIMIT_WINDOW = 60       # 限流窗口（秒）
+CACHE_EXPIRE_DAYS = 7       # 缓存有效期（天）
+CACHE_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache.db")
+
+# 从环境变量覆盖默认配置
+SERVER_PORT = int(os.getenv('SERVER_PORT', SERVER_PORT))
+SERVER_HOST = os.getenv('SERVER_HOST', SERVER_HOST)
+DEBUG_MODE = os.getenv('DEBUG_MODE', 'false').lower() == 'true'
+SEARCH_TIMEOUT = int(os.getenv('SEARCH_TIMEOUT', SEARCH_TIMEOUT))
+TOTAL_SEARCH_TIMEOUT = int(os.getenv('TOTAL_SEARCH_TIMEOUT', TOTAL_SEARCH_TIMEOUT))
+RATE_LIMIT_MAX = int(os.getenv('RATE_LIMIT_MAX', RATE_LIMIT_MAX))
+RATE_LIMIT_WINDOW = int(os.getenv('RATE_LIMIT_WINDOW', RATE_LIMIT_WINDOW))
+CACHE_EXPIRE_DAYS = int(os.getenv('CACHE_EXPIRE_DAYS', CACHE_EXPIRE_DAYS))
+
+# 项目根目录（动态获取，不再硬编码）
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = MAX_CONTENT_LENGTH
+CORS(app, origins=CORS_ORIGINS)
+
+# ============================================================
+# 安全模块 - Rate Limiting & 输入消毒
+# ============================================================
+
+# 内存 IP 限流字典 {ip: [(timestamp, ...)]}
+_rate_limit_store = defaultdict(list)
+_rate_limit_lock = threading.Lock()
+
+
+def check_rate_limit(client_ip):
+    """
+    检查 IP 是否超过限流阈值
+    返回 True 表示允许，False 表示被限流
+    """
+    now = time.time()
+    with _rate_limit_lock:
+        # 清理过期记录
+        _rate_limit_store[client_ip] = [
+            t for t in _rate_limit_store[client_ip]
+            if now - t < RATE_LIMIT_WINDOW
+        ]
+        if len(_rate_limit_store[client_ip]) >= RATE_LIMIT_MAX:
+            return False
+        _rate_limit_store[client_ip].append(now)
+        return True
+
+
+def sanitize_input(text):
+    """对用户输入进行 HTML 转义"""
+    if not text:
+        return ""
+    return html.escape(str(text).strip())
+
+
+# ============================================================
+# SQLite 缓存模块
+# ============================================================
+
+_cache_lock = threading.Lock()
+
+
+def get_cache_db():
+    """获取缓存数据库连接"""
+    conn = sqlite3.connect(CACHE_DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_cache_db():
+    """初始化缓存数据库"""
+    conn = get_cache_db()
+    try:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS search_cache (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                destination TEXT NOT NULL,
+                query_type TEXT NOT NULL,
+                results TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_cache_dest_type ON search_cache(destination, query_type)')
+        conn.commit()
+        print(f"[缓存] SQLite 缓存数据库已初始化: {CACHE_DB_PATH}")
+    finally:
+        conn.close()
+
+
+def get_cached_results(destination, query_type):
+    """
+    查询缓存，命中返回结果，否则返回 None
+    """
+    conn = get_cache_db()
+    try:
+        cursor = conn.execute(
+            '''SELECT results, created_at FROM search_cache
+               WHERE destination = ? AND query_type = ?
+               AND created_at > datetime('now', ?)
+               ORDER BY created_at DESC LIMIT 1''',
+            (destination, query_type, f'-{CACHE_EXPIRE_DAYS} days')
+        )
+        row = cursor.fetchone()
+        if row:
+            print(f"[缓存] 命中: destination={destination}, type={query_type}, cached_at={row['created_at']}")
+            return json.loads(row['results'])
+        return None
+    except Exception as e:
+        print(f"[缓存] 查询错误: {e}")
+        return None
+    finally:
+        conn.close()
+
+
+def set_cached_results(destination, query_type, results):
+    """将搜索结果写入缓存"""
+    conn = get_cache_db()
+    try:
+        conn.execute(
+            '''INSERT INTO search_cache (destination, query_type, results)
+               VALUES (?, ?, ?)''',
+            (destination, query_type, json.dumps(results, ensure_ascii=False))
+        )
+        conn.commit()
+        print(f"[缓存] 写入: destination={destination}, type={query_type}")
+    except Exception as e:
+        print(f"[缓存] 写入错误: {e}")
+    finally:
+        conn.close()
+
+
+def get_cache_stats():
+    """获取缓存统计信息"""
+    conn = get_cache_db()
+    try:
+        total = conn.execute('SELECT COUNT(*) as cnt FROM search_cache').fetchone()['cnt']
+        active = conn.execute(
+            '''SELECT COUNT(*) as cnt FROM search_cache
+               WHERE created_at > datetime('now', ?)''',
+            (f'-{CACHE_EXPIRE_DAYS} days',)
+        ).fetchone()['cnt']
+        expired = total - active
+        destinations = conn.execute(
+            'SELECT COUNT(DISTINCT destination) as cnt FROM search_cache'
+        ).fetchone()['cnt']
+        latest = conn.execute(
+            'SELECT destination, query_type, created_at FROM search_cache ORDER BY created_at DESC LIMIT 5'
+        ).fetchall()
+        return {
+            "total_entries": total,
+            "active_entries": active,
+            "expired_entries": expired,
+            "unique_destinations": destinations,
+            "recent_entries": [dict(r) for r in latest]
+        }
+    finally:
+        conn.close()
+
+
+def clear_cache():
+    """清空缓存"""
+    conn = get_cache_db()
+    try:
+        deleted = conn.execute('DELETE FROM search_cache').rowcount
+        conn.commit()
+        return deleted
+    finally:
+        conn.close()
+
+
+# ============================================================
+# 内置热门目的地数据库（10个目的地，秒级响应）
+# ============================================================
+BUILTIN_DB = {
+    "桂林": {
+        "name": "桂林", "subtitle": "山水甲天下", "days": 3, "theme": "山水风光",
+        "bestSeason": "春秋", "seasonNote": "4-5月漓江烟雨朦胧，9-11月秋高气爽、龙脊梯田金黄",
+        "transport": [
+            {"from": "北京", "to": "桂林", "type": "高铁", "detail": "G529等，约10-11小时，二等座约¥750", "price": "750"},
+            {"from": "上海", "to": "桂林", "type": "高铁", "detail": "G1501等，约9小时，二等座约¥670", "price": "670"},
+            {"from": "广州", "to": "桂林", "type": "动车", "detail": "D2982等，约3小时，二等座约¥180", "price": "180"}
+        ],
+        "localTransport": "公交、网约车、共享电动车为主。桂林↔阳朔动车20-30分钟/¥25。龙脊梯田建议拼车或报小团。",
+        "attractions": [
+            {"name": "象鼻山公园", "ticket": "免费（需预约）", "time": "全天（6:30-18:30）", "tip": "桂林城徽，清晨7-8点人少拍照最佳，3号门进2号门出"},
+            {"name": "漓江风景区（三星船）", "ticket": "¥215/人", "time": "8:40/9:20/10:20", "tip": "磨盘山→阳朔，约4小时，20元人民币背景取景地"},
+            {"name": "遇龙河竹筏漂流", "ticket": "¥200-320/筏", "time": "8:00-17:00", "tip": "水厄底→工农桥段性价比最高，需提前一天在'遇龙河'公众号预约"},
+            {"name": "阳朔西街", "ticket": "免费", "time": "全天", "tip": "中西文化交融步行街，晚上热闹，品尝啤酒鱼必去"},
+            {"name": "两江四湖（夜游）", "ticket": "¥210/人", "time": "19:30-21:30", "tip": "日月双塔是标志性景观，灯光璀璨"},
+            {"name": "龙脊梯田", "ticket": "¥80/人", "time": "全天", "tip": "4月灌水期如镜面，9-10月金黄稻穗，建议住一晚看日出云海"}
+        ],
+        "foods": [
+            {"name": "桂林米粉", "shop": "老东江米粉、崇善米粉", "price": "5-8元/碗", "desc": "卤水28种香料熬制，先干捞吃原味再加骨汤"},
+            {"name": "阳朔啤酒鱼", "shop": "大师傅啤酒鱼、谢大姐啤酒鱼", "price": "60-100元/份", "desc": "漓江活鱼配本地啤酒焖煮，酸辣开胃"},
+            {"name": "荔浦芋扣肉", "shop": "椿记烧鹅、正宗桂林菜馆", "price": "38-58元/份", "desc": "芋头粉糯香甜，五花肉肥而不腻"},
+            {"name": "田螺酿", "shop": "东西巷小吃街", "price": "15-25元/份", "desc": "田螺去壳填入猪肉香料焖煮，桂林特色"},
+            {"name": "桂林酸嘢", "shop": "街头巷尾随处可见", "price": "5-15元/份", "desc": "腌制水果蔬菜，酸甜辣爽，解腻神器"}
+        ],
+        "hotels": [
+            {"name": "汉庭酒店（桂林两江四湖店）", "area": "市区", "priceEco": "150-200", "priceComfort": "200-350", "priceLuxury": "350-500", "tip": "步行可达两江四湖和东西巷"},
+            {"name": "港舍酒店（阳朔西街店）", "area": "阳朔", "priceEco": "180-280", "priceComfort": "280-450", "priceLuxury": "450-700", "tip": "西街附近，交通便利，评分4.7"},
+            {"name": "阳朔遇龙河民宿", "area": "阳朔", "priceEco": "120-200", "priceComfort": "200-400", "priceLuxury": "400-800", "tip": "遇龙河沿岸民宿风景优美，安静舒适"}
+        ],
+        "tips": [
+            "热门景点需提前实名预约：漓江游船、遇龙河竹筏、象鼻山",
+            "避开景区拉客的米粉店，小巷老店5-8元一碗，景区翻倍",
+            "阳朔啤酒鱼提前问清价格，选明码标价的老字号",
+            "龙脊梯田山路弯多，晕车的提前吃药",
+            "桂林天气多变，出门常备雨具",
+            "带学生证可享部分景点半价优惠"
+        ],
+        "packing": ["防滑运动鞋", "薄外套（早晚温差大）", "雨衣/雨伞", "防晒霜", "防蚊喷雾", "充电宝", "防水手机袋（竹筏用）"]
+    },
+    "东北赏雪": {
+        "name": "东北赏雪", "subtitle": "威海·烟台·长白山·哈尔滨·横道河子", "days": 10, "theme": "冬季赏雪",
+        "bestSeason": "冬季", "seasonNote": "12月下旬-2月中旬最佳，冰雪大世界开放期12月20日-2月28日",
+        "transport": [
+            {"from": "北京", "to": "青岛", "type": "卧铺", "detail": "Z349/D25，约9.5小时，硬卧¥207", "price": "207"},
+            {"from": "青岛", "to": "威海", "type": "动车", "detail": "D2925，约1小时40分，¥84", "price": "84"},
+            {"from": "烟台", "to": "大连", "type": "轮渡", "detail": "约7小时，三等A舱¥270/二等B舱¥360", "price": "270"},
+            {"from": "大连", "to": "吉林", "type": "硬卧", "detail": "约13小时，¥200，夜间卧铺", "price": "200"},
+            {"from": "吉林", "to": "长白山", "type": "动车", "detail": "约1.5-2小时，¥98", "price": "98"},
+            {"from": "长白山", "to": "哈尔滨", "type": "动车", "detail": "D551，约3小时37分，¥221", "price": "221"},
+            {"from": "哈尔滨", "to": "横道河子", "type": "动车", "detail": "D8515，约1小时31分，¥92", "price": "92"},
+            {"from": "哈尔滨西", "to": "北京丰台", "type": "硬卧", "detail": "T184，约14小时46分，¥268.5", "price": "268"}
+        ],
+        "localTransport": "全程火车+轮渡为主。长白山站距北坡约40分钟车程，出站有拼车/公交。",
+        "attractions": [
+            {"name": "威海火炬八街", "ticket": "免费", "time": "全天", "tip": "下雪天绝美，晴天蓝海+彩色房子出片，早上8点前去人少"},
+            {"name": "烟台山/朝阳街", "ticket": "免费", "time": "全天", "tip": "朝阳街文艺打卡地，所城里老烟台历史街区"},
+            {"name": "长白山天池（北坡）", "ticket": "门票¥105+环保车¥85+天池车¥80", "time": "6:30-16:30", "tip": "冬季经常因大风关闭，出发前关注'长白山'公众号"},
+            {"name": "魔界漂流", "ticket": "约¥198", "time": "7:00-16:00", "tip": "雾凇仙境感，12月-2月限定"},
+            {"name": "哈尔滨冰雪大世界", "ticket": "¥328", "time": "10:00-22:00", "tip": "里面吃的超贵，一定要自带食物和保温杯"},
+            {"name": "圣索菲亚大教堂", "ticket": "外观免费/内部¥20", "time": "全天", "tip": "拍照打卡外观即可，没必要买票进内部"},
+            {"name": "横道河子俄式小镇", "ticket": "免费", "time": "全天", "tip": "百年俄式火车站+机车库是摄影圣地"},
+            {"name": "东北虎园", "ticket": "¥45", "time": "8:30-17:00", "tip": "横道河子，老人¥25（65岁以上）"}
+        ],
+        "foods": [
+            {"name": "马迭尔冰棍", "shop": "中央大街百年老店", "price": "5元/根", "desc": "冬天吃更有感觉，和华梅老面包夹着吃是经典"},
+            {"name": "道里菜市场", "shop": "道里菜市场", "price": "人均30-50元", "desc": "红肠、肉丸、凉拌菜、麻辣烫，本地人推荐"},
+            {"name": "华梅老面包", "shop": "中央大街华梅", "price": "8-12元", "desc": "百年老店，和马迭尔冰棍夹着吃"},
+            {"name": "杀猪菜", "shop": "哈尔滨本地餐馆", "price": "40-60元/份", "desc": "猪肉酸菜血肠炖煮，东北经典"},
+            {"name": "烟台海鲜", "shop": "烟台海鲜市场/朝阳街", "price": "人均60-100元", "desc": "冬季海鲜肥美便宜，鲅鱼水饺必吃"},
+            {"name": "尹胖子油炸糕", "shop": "哈药六厂旁边", "price": "3-5元/个", "desc": "小红书爆款，外酥里糯"}
+        ],
+        "hotels": [
+            {"name": "汉庭/如家（栈桥附近）", "area": "青岛", "priceEco": "150-200", "priceComfort": "200-300", "priceLuxury": "300-500", "tip": "方便第二天去威海"},
+            {"name": "MANNA漫哪民宿（半月湾店）", "area": "威海", "priceEco": "200-350", "priceComfort": "350-500", "priceLuxury": "500-800", "tip": "180度海景房，可在房间看日出"},
+            {"name": "长白山原乡民俗酒店", "area": "长白山", "priceEco": "300-500", "priceComfort": "500-800", "priceLuxury": "800-1200", "tip": "非遗民俗底蕴+含温泉体验"},
+            {"name": "全季/亚朵（中央大街附近）", "area": "哈尔滨", "priceEco": "200-350", "priceComfort": "350-500", "priceLuxury": "500-800", "tip": "步行可达主要景点和美食街"}
+        ],
+        "tips": [
+            "冰雪大世界里面吃的超贵且难吃，一定要带吃的进去！保温杯装热水",
+            "长白山天池冬季经常因大风关闭，出发前关注公众号实时查看",
+            "烟台-大连轮渡旺季船票紧张，提前买；晕船的提前吃晕船药",
+            "东北菜分量极大，两个人点三个菜足够，别点多了浪费",
+            "零下20度手机会自动关机，贴暖宝宝在手机背面，备充电宝",
+            "滑雪场选正规大型雪场，新手请教练（约¥200/小时）",
+            "全程学生证优惠可省500-800元"
+        ],
+        "packing": ["长款羽绒服（零下20-30度）", "保暖内衣", "雪地靴（防滑）", "帽子（遮耳朵）", "围巾", "触屏手套", "暖宝宝（多带）", "保温杯", "润唇膏", "面霜", "防晒霜"]
+    },
+    "成都": {
+        "name": "成都", "subtitle": "天府之国·美食之都", "days": 4, "theme": "美食文化",
+        "bestSeason": "春秋", "seasonNote": "3-6月春暖花开，9-11月秋高气爽，夏季较热但美食不受影响",
+        "transport": [
+            {"from": "北京", "to": "成都", "type": "高铁", "detail": "G89等，约7.5-8小时，二等座约¥778", "price": "778"},
+            {"from": "上海", "to": "成都", "type": "高铁", "detail": "D952等，约12小时，二等座约¥953", "price": "953"},
+            {"from": "广州", "to": "成都", "type": "高铁", "detail": "G1756等，约8小时，二等座约¥680", "price": "680"}
+        ],
+        "localTransport": "地铁覆盖主要景点，非常方便。支付宝领取'成都电子公交卡'。宽窄巷子/锦里步行可达。",
+        "attractions": [
+            {"name": "大熊猫繁育研究基地", "ticket": "¥55", "time": "7:30-18:00（17:00停止入园）", "tip": "建议8点前到，上午熊猫活跃，看小熊猫和月亮产房"},
+            {"name": "宽窄巷子", "ticket": "免费", "time": "全天", "tip": "清朝古街道，逛吃拍照，建议1-2小时"},
+            {"name": "锦里古街", "ticket": "免费", "time": "全天", "tip": "武侯祠旁，夜景更美，小吃集中"},
+            {"name": "都江堰", "ticket": "¥80", "time": "8:00-17:30", "tip": "世界文化遗产，建议搭配青城山一日游"},
+            {"name": "武侯祠", "ticket": "¥50", "time": "8:00-20:00", "tip": "三国文化圣地，和锦里紧挨着"},
+            {"name": "春熙路/太古里", "ticket": "免费", "time": "全天", "tip": "成都最繁华商圈，IFS大熊猫雕塑打卡"}
+        ],
+        "foods": [
+            {"name": "火锅", "shop": "小龙坎、大龙燚、蜀大侠", "price": "人均80-120元", "desc": "成都必吃！牛油锅底配毛肚鸭肠黄喉，微辣入门"},
+            {"name": "串串香", "shop": "马路边边、钢管厂五区小郡肝", "price": "人均40-60元", "desc": "选签签按签计费，比火锅便宜，种类更多"},
+            {"name": "担担面", "shop": "甘食记、陈麻婆豆腐店", "price": "12-18元/碗", "desc": "麻辣鲜香，面条筋道，成都经典小吃"},
+            {"name": "龙抄手", "shop": "龙抄手总店（春熙路）", "price": "15-25元/份", "desc": "成都名小吃，皮薄馅嫩，清汤/红油可选"},
+            {"name": "甜水面", "shop": "洞子口张老二凉粉", "price": "8-12元/碗", "desc": "粗面条配甜辣酱，口感独特"},
+            {"name": "钵钵鸡", "shop": "叶婆婆钵钵鸡", "price": "人均30-50元", "desc": "冷串串，红油/藤椒两种口味，解馋神器"}
+        ],
+        "hotels": [
+            {"name": "汉庭酒店（春熙路店）", "area": "市中心", "priceEco": "180-250", "priceComfort": "250-400", "priceLuxury": "400-600", "tip": "地铁2号线直达，去哪都方便"},
+            {"name": "全季酒店（宽窄巷子店）", "area": "市中心", "priceEco": "200-300", "priceComfort": "300-450", "priceLuxury": "450-700", "tip": "步行可达宽窄巷子，周边美食多"},
+            {"name": "成都民宿（太古里附近）", "area": "市中心", "priceEco": "150-250", "priceComfort": "250-400", "priceLuxury": "400-800", "tip": "体验成都慢生活，选带院子的民宿"}
+        ],
+        "tips": [
+            "大熊猫基地一定要早去！8点开门，9点后熊猫就回房睡觉了",
+            "火锅不要点特辣，成都的微辣对很多外地人已经很辣了",
+            "宽窄巷子和锦里选一个逛就行，风格类似",
+            "都江堰+青城山建议报一日游团，交通方便省心",
+            "成都人说话嗲嗲的但很热情，问路很方便",
+            "带肠胃药，川菜辣的容易不适应"
+        ],
+        "packing": ["舒适步行鞋", "薄外套", "雨伞", "肠胃药", "防晒霜", "充电宝"]
+    },
+    "云南大理丽江": {
+        "name": "云南大理丽江", "subtitle": "苍山洱海·古城雪山", "days": 5, "theme": "民族风情",
+        "bestSeason": "春秋", "seasonNote": "3-5月春暖花开，9-11月秋高气爽，夏季雨多但凉爽",
+        "transport": [
+            {"from": "北京", "to": "大理", "type": "飞机", "detail": "直飞大理或昆明转高铁，机票500-1200元", "price": "800"},
+            {"from": "上海", "to": "大理", "type": "飞机", "detail": "直飞大理或昆明转高铁，机票400-900元", "price": "600"},
+            {"from": "昆明", "to": "大理", "type": "动车", "detail": "D8712等，约2小时，二等座¥145", "price": "145"},
+            {"from": "大理", "to": "丽江", "type": "动车", "detail": "D8127等，约1.5小时，二等座¥80", "price": "80"}
+        ],
+        "localTransport": "大理租电动车约50元/天环洱海。丽江古城内步行。大理↔丽江动车1.5小时。",
+        "attractions": [
+            {"name": "洱海", "ticket": "免费（环海）", "time": "全天", "tip": "租电动车或自驾环海，双廊、小普陀、喜洲古镇必停"},
+            {"name": "大理古城", "ticket": "免费", "time": "全天", "tip": "人民路文艺小店多，洋人街酒吧热闹，建议傍晚逛"},
+            {"name": "玉龙雪山", "ticket": "进山费¥100+大索道¥140+环保车¥20", "time": "7:00-16:00", "tip": "海拔4506米，提前买氧气瓶（¥20-30），注意高反"},
+            {"name": "丽江古城", "ticket": "免费（古城维护费50元可选）", "time": "全天", "tip": "世界文化遗产，夜景绝美，四方街是中心"},
+            {"name": "束河古镇", "ticket": "免费", "time": "全天", "tip": "比丽江古城安静，适合慢慢逛"},
+            {"name": "蓝月谷", "ticket": "含在玉龙雪山门票内", "time": "全天", "tip": "水质碧蓝如翡翠，拍照超美，在雪山景区内"}
+        ],
+        "foods": [
+            {"name": "过桥米线", "shop": "建新园、桥香园", "price": "15-30元/碗", "desc": "云南经典，滚烫鸡汤配各种配料自己涮"},
+            {"name": "饵丝/饵块", "shop": "大理古城小吃店", "price": "8-15元/碗", "desc": "大米制品，炒饵块、煮饵丝都好吃"},
+            {"name": "鲜花饼", "shop": "嘉华饼屋", "price": "5-10元/个", "desc": "玫瑰花馅酥饼，伴手礼首选"},
+            {"name": "腊排骨火锅", "shop": "丽江古城阿婆腊排骨", "price": "人均50-80元", "desc": "丽江特色，排骨软烂入味"},
+            {"name": "烤乳扇", "shop": "大理古城路边摊", "price": "5-8元/个", "desc": "牛奶制成，烤后蘸玫瑰酱，大理特色"},
+            {"name": "野生菌火锅", "shop": "丽江/大理本地菌菇火锅店", "price": "人均80-150元", "desc": "云南野生菌种类丰富，夏季最鲜"}
+        ],
+        "hotels": [
+            {"name": "大理洱海边民宿", "area": "大理", "priceEco": "150-300", "priceComfort": "300-600", "priceLuxury": "600-1200", "tip": "选双廊或才村附近，推窗见洱海"},
+            {"name": "丽江古城客栈", "area": "丽江", "priceEco": "100-250", "priceComfort": "250-500", "priceLuxury": "500-1000", "tip": "选古城边缘安静位置，内部太吵"},
+            {"name": "束河古镇客栈", "area": "束河", "priceEco": "120-200", "priceComfort": "200-400", "priceLuxury": "400-800", "tip": "比丽江古城安静，适合深度体验"}
+        ],
+        "tips": [
+            "玉龙雪山海拔高，提前在山下买氧气瓶，上山后慢慢走别跑",
+            "大理环洱海建议租电动车，约50元/天，比自驾灵活",
+            "丽江古城维护费50元，部分景点需要，可选择性购买",
+            "云南紫外线强，防晒霜SPF50+必备",
+            "雨季（6-8月）带雨具，但雨后彩虹很美",
+            "鲜花饼选嘉华品牌，机场也有卖方便带走"
+        ],
+        "packing": ["防晒霜SPF50+", "墨镜", "薄外套（早晚凉）", "雨伞", "舒适步行鞋", "氧气瓶（雪山用）", "保湿霜"]
+    },
+    "西安": {
+        "name": "西安", "subtitle": "千年古都·丝路起点", "days": 3, "theme": "历史文化",
+        "bestSeason": "春秋", "seasonNote": "3-5月春暖花开，9-11月秋高气爽，夏季炎热冬季干冷",
+        "transport": [
+            {"from": "北京", "to": "西安", "type": "高铁", "detail": "G87等，约4.5-5.5小时，二等座约¥515", "price": "515"},
+            {"from": "上海", "to": "西安", "type": "高铁", "detail": "G1922等，约6-7小时，二等座约¥670", "price": "670"},
+            {"from": "成都", "to": "西安", "type": "高铁", "detail": "D1932等，约3.5-4小时，二等座约¥263", "price": "263"}
+        ],
+        "localTransport": "地铁覆盖主要景点，非常方便。兵马俑在临潼区，需坐地铁9号线+公交或打车。",
+        "attractions": [
+            {"name": "秦始皇兵马俑博物馆", "ticket": "¥120", "time": "8:30-18:00（旺季）/17:00（淡季）", "tip": "世界第八大奇迹，建议请讲解员（¥100左右）或租讲解器"},
+            {"name": "华清宫", "ticket": "¥120", "time": "7:30-18:00", "tip": "和兵马俑在同一线路，可安排同一天"},
+            {"name": "大雁塔", "ticket": "登塔¥25/不登塔免费", "time": "8:00-18:00", "tip": "玄奘藏经之地，北广场音乐喷泉晚上8点开始"},
+            {"name": "回民街/洒金桥", "ticket": "免费", "time": "全天", "tip": "西安美食集中地，洒金桥比回民街更本地化"},
+            {"name": "西安城墙", "ticket": "¥54", "time": "8:00-22:00", "tip": "可租自行车骑行城墙一圈约1.5小时"},
+            {"name": "陕西历史博物馆", "ticket": "免费（需预约）/珍宝馆¥30", "time": "8:30-18:00（周一闭馆）", "tip": "中国四大博物馆之一，免费票极难抢，建议提前3天预约"}
+        ],
+        "foods": [
+            {"name": "肉夹馍", "shop": "子午路张记、樊记肉夹馍", "price": "10-15元/个", "desc": "腊汁肉配白吉馍，西安第一名吃"},
+            {"name": "羊肉泡馍", "shop": "老孙家、同盛祥", "price": "25-40元/碗", "desc": "自己掰馍是仪式感，越碎越好"},
+            {"name": "凉皮", "shop": "魏家凉皮、陕拾叁", "price": "8-12元/碗", "desc": "酸辣爽口，夏天必吃"},
+            {"name": "biangbiang面", "shop": "回民街面馆", "price": "15-25元/碗", "desc": "一根面宽如裤带，油泼辣子香"},
+            {"name": "灌汤包", "shop": "贾三灌汤包", "price": "20-30元/笼", "desc": "回民街名店，皮薄汁多"},
+            {"name": "甑糕", "shop": "东南亚甑糕", "price": "5-8元/份", "desc": "红枣糯米蒸制，软糯香甜"}
+        ],
+        "hotels": [
+            {"name": "汉庭/如家（钟楼店）", "area": "市中心", "priceEco": "180-250", "priceComfort": "250-400", "priceLuxury": "400-600", "tip": "钟楼附近，去哪都方便，地铁2号线"},
+            {"name": "全季酒店（大雁塔店）", "area": "大雁塔", "priceEco": "200-300", "priceComfort": "300-450", "priceLuxury": "450-700", "tip": "步行可达大雁塔和大唐不夜城"},
+            {"name": "城墙内民宿", "area": "城墙内", "priceEco": "150-280", "priceComfort": "280-500", "priceLuxury": "500-900", "tip": "体验古都生活，选带院子的民宿"}
+        ],
+        "tips": [
+            "兵马俑一定要请讲解或租讲解器，否则就是看泥人",
+            "陕西历史博物馆免费票极难抢，提前3天在公众号预约",
+            "回民街主街偏贵偏游客，洒金桥更本地化更实惠",
+            "肉夹馍选腊汁肉夹馍（汉民）或腊牛羊肉夹馍（回民）都好吃",
+            "城墙骑行很推荐，下午4-6点光线最好",
+            "大唐不夜城晚上去，灯光秀和表演很精彩"
+        ],
+        "packing": ["舒适步行鞋", "薄外套", "防晒霜", "充电宝", "保温杯"]
+    },
+    "厦门": {
+        "name": "厦门", "subtitle": "海上花园·文艺之城", "days": 3, "theme": "海滨文艺",
+        "bestSeason": "春秋", "seasonNote": "3-5月和10-12月最佳，夏季炎热台风多",
+        "transport": [
+            {"from": "北京", "to": "厦门", "type": "高铁", "detail": "G323等，约11-12小时，二等座约¥780", "price": "780"},
+            {"from": "上海", "to": "厦门", "type": "高铁", "detail": "D3201等，约6.5小时，二等座约¥400", "price": "400"},
+            {"from": "广州", "to": "厦门", "type": "动车", "detail": "D2315等，约4小时，二等座约¥200", "price": "200"}
+        ],
+        "localTransport": "BRT快速公交、地铁、公交覆盖。鼓浪屿需从东渡邮轮中心坐船（¥35往返）。",
+        "attractions": [
+            {"name": "鼓浪屿", "ticket": "上岛船票¥35（往返）", "time": "7:00-17:30（船）", "tip": "日光岩¥60必上，俯瞰全岛。提前在'厦门轮渡'公众号购票"},
+            {"name": "南普陀寺", "ticket": "免费", "time": "4:00-18:00", "tip": "闽南名刹，可爬后山俯瞰厦门大学和海景"},
+            {"name": "厦门大学", "ticket": "免费（需预约）", "time": "限时段开放", "tip": "最美大学之一，芙蓉隧道涂鸦墙打卡"},
+            {"name": "曾厝垵", "ticket": "免费", "time": "全天", "tip": "文艺渔村，小吃集中，晚上热闹"},
+            {"name": "环岛路", "ticket": "免费", "time": "全天", "tip": "沿海骑行/散步，白城沙滩到会展中心段最美"},
+            {"name": "中山路步行街", "ticket": "免费", "time": "全天", "tip": "骑楼建筑，购物美食一条街"}
+        ],
+        "foods": [
+            {"name": "沙茶面", "shop": "乌糖沙茶面、月华沙茶面", "price": "15-25元/碗", "desc": "厦门第一名吃，沙茶汤底浓郁"},
+            {"name": "海蛎煎", "shop": "莲欢海蛎煎", "price": "15-20元/份", "desc": "闽南经典，外酥里嫩配甜辣酱"},
+            {"name": "土笋冻", "shop": "中山路土笋冻", "price": "10-15元/份", "desc": "厦门特色小吃，配酱油醋芥末"},
+            {"name": "花生汤", "shop": "黄则和花生汤", "price": "8-12元/碗", "desc": "花生软烂，甜而不腻，配油条"},
+            {"name": "姜母鸭", "shop": "灌顶姜母鸭", "price": "50-80元/份", "desc": "砂锅慢炖，姜味浓郁，冬季必吃"},
+            {"name": "烧肉粽", "shop": "1980烧肉粽", "price": "8-12元/个", "desc": "闽南肉粽，料足味美"}
+        ],
+        "hotels": [
+            {"name": "汉庭/如家（中山路店）", "area": "市区", "priceEco": "180-250", "priceComfort": "250-400", "priceLuxury": "400-600", "tip": "中山路附近，交通便利"},
+            {"name": "曾厝垵民宿", "area": "曾厝垵", "priceEco": "150-300", "priceComfort": "300-500", "priceLuxury": "500-800", "tip": "文艺风格，步行到海边"},
+            {"name": "鼓浪屿民宿", "area": "鼓浪屿", "priceEco": "200-400", "priceComfort": "400-700", "priceLuxury": "700-1500", "tip": "住一晚体验岛上清晨的宁静"}
+        ],
+        "tips": [
+            "鼓浪屿船票提前在'厦门轮渡'公众号购买，旺季紧张",
+            "厦门大学需提前在公众号预约，限时段开放",
+            "曾厝垵小吃比中山路贵，但种类更多更文艺",
+            "环岛路租自行车约20元/天，沿海骑行很惬意",
+            "夏季注意防晒和台风预警",
+            "鼓浪屿岛上没有机动车，全程步行，穿舒适鞋子"
+        ],
+        "packing": ["防晒霜SPF50+", "墨镜", "薄外套", "雨伞", "舒适步行鞋", "泳衣（可选）"]
+    },
+    "北京": {
+        "name": "北京", "subtitle": "首都·千年帝都", "days": 4, "theme": "历史文化",
+        "bestSeason": "春秋", "seasonNote": "4-5月和9-10月最佳，夏季炎热冬季干冷",
+        "transport": [
+            {"from": "上海", "to": "北京", "type": "高铁", "detail": "G2等，约4.5小时，二等座约¥553", "price": "553"},
+            {"from": "广州", "to": "北京", "type": "高铁", "detail": "G80等，约8小时，二等座约¥862", "price": "862"},
+            {"from": "成都", "to": "北京", "type": "高铁", "detail": "G89等，约7.5-8小时，二等座约¥778", "price": "778"}
+        ],
+        "localTransport": "地铁覆盖所有景点，非常方便。一卡通或手机NFC刷卡。故宫周边建议步行。",
+        "attractions": [
+            {"name": "故宫博物院", "ticket": "¥60（旺季）/¥40（淡季）", "time": "8:30-17:00（16:10停止入馆，周一闭馆）", "tip": "世界最大宫殿群，建议提前在'故宫博物院'公众号预约，旺季秒光"},
+            {"name": "八达岭长城", "ticket": "¥40（旺季）/¥35（淡季）", "time": "6:30-16:30", "tip": "坐市郊S2线火车或877路公交，建议早去避开人流"},
+            {"name": "颐和园", "ticket": "¥30（旺季）/¥20（淡季）", "time": "6:30-18:00（旺季）", "tip": "皇家园林，昆明湖+长廊+十七孔桥，建议半天"},
+            {"name": "天坛公园", "ticket": "联票¥34/门票¥15", "time": "6:00-22:00（景点8:00-17:30）", "tip": "祈年殿是标志，回音壁有趣"},
+            {"name": "天安门广场", "ticket": "免费", "time": "5:00-22:00（升旗仪式日出时分）", "tip": "看升旗仪式需早起，安检严格带身份证"},
+            {"name": "南锣鼓巷/什刹海", "ticket": "免费", "time": "全天", "tip": "胡同文化体验，什刹海酒吧街晚上热闹"}
+        ],
+        "foods": [
+            {"name": "北京烤鸭", "shop": "全聚德、大董、四季民福", "price": "人均150-250元", "desc": "北京第一名吃，全聚德百年老店，四季民福性价比高"},
+            {"name": "炸酱面", "shop": "海碗居、方砖厂69号", "price": "18-30元/碗", "desc": "黄酱肉丁配手擀面，地道北京味"},
+            {"name": "卤煮火烧", "shop": "北新桥卤煮老店", "price": "20-30元/碗", "desc": "猪肠猪肺火烧炖煮，北京特色"},
+            {"name": "豆汁焦圈", "shop": "护国寺小吃", "price": "5-8元/碗", "desc": "北京传统早餐，豆汁酸爽，爱的人很爱"},
+            {"name": "涮羊肉", "shop": "东来顺、聚宝源", "price": "人均100-180元", "desc": "铜锅涮肉，手切鲜羊肉，冬天必吃"},
+            {"name": "驴打滚/艾窝窝", "shop": "护国寺小吃、牛街白记", "price": "5-10元/个", "desc": "北京传统糕点，软糯香甜"}
+        ],
+        "hotels": [
+            {"name": "汉庭/如家（王府井店）", "area": "市中心", "priceEco": "250-350", "priceComfort": "350-550", "priceLuxury": "550-900", "tip": "步行可达故宫和王府井"},
+            {"name": "全季酒店（前门店）", "area": "前门", "priceEco": "280-400", "priceComfort": "400-600", "priceLuxury": "600-1000", "tip": "近天安门广场和大栅栏"},
+            {"name": "胡同民宿（什刹海附近）", "area": "什刹海", "priceEco": "200-400", "priceComfort": "400-700", "priceLuxury": "700-1500", "tip": "体验老北京胡同生活"}
+        ],
+        "tips": [
+            "故宫门票提前7天在公众号预约，旺季秒光，定好闹钟抢",
+            "长城选八达岭最经典，慕田峪人少但交通不便",
+            "北京景点分散，每天安排1-2个就够了，别赶",
+            "烤鸭选四季民福（故宫店）性价比最高，不用非去全聚德",
+            "天安门看升旗需带身份证，安检严格",
+            "地铁出行最方便，办一卡通或手机NFC"
+        ],
+        "packing": ["舒适步行鞋", "防晒霜", "薄外套", "身份证", "充电宝", "保温杯"]
+    },
+    "三亚": {
+        "name": "三亚", "subtitle": "东方夏威夷·热带天堂", "days": 4, "theme": "海滨度假",
+        "bestSeason": "冬春", "seasonNote": "11月-次年4月最佳，避寒胜地。夏季炎热多台风",
+        "transport": [
+            {"from": "北京", "to": "三亚", "type": "飞机", "detail": "直飞约4小时，机票600-1500元", "price": "1000"},
+            {"from": "上海", "to": "三亚", "type": "飞机", "detail": "直飞约3小时，机票500-1200元", "price": "800"},
+            {"from": "广州", "to": "三亚", "type": "飞机", "detail": "直飞约1.5小时，机票300-800元", "price": "500"}
+        ],
+        "localTransport": "公交覆盖主要景点但班次少，建议打车或租车。三亚→蜈支洲岛需乘船。",
+        "attractions": [
+            {"name": "亚龙湾", "ticket": "免费（沙滩）", "time": "全天", "tip": "天下第一湾，水质清澈，适合游泳和潜水"},
+            {"name": "蜈支洲岛", "ticket": "¥136+往返船票", "time": "8:00-17:30", "tip": "中国马尔代夫，水上项目丰富（潜水¥400-800），需提前购票"},
+            {"name": "天涯海角", "ticket": "¥68", "time": "7:30-18:00", "tip": "三亚标志性景点，拍照打卡"},
+            {"name": "南山文化旅游区", "ticket": "¥129", "time": "8:00-17:30", "tip": "108米海上观音像，佛教文化圣地"},
+            {"name": "呀诺达雨林", "ticket": "¥150", "time": "8:00-17:30", "tip": "热带雨林体验，踏瀑戏水项目有趣"},
+            {"name": "三亚湾椰梦长廊", "ticket": "免费", "time": "全天", "tip": "看日落最佳地点，20公里椰林海滩"}
+        ],
+        "foods": [
+            {"name": "海鲜大餐", "shop": "第一市场（已搬迁至新址）", "price": "人均100-200元", "desc": "自己买海鲜找店加工，加工费15-30元/斤"},
+            {"name": "椰子鸡", "shop": "嗲嗲的椰子鸡、椰小婉", "price": "人均80-130元", "desc": "椰子水煮文昌鸡，清甜鲜美"},
+            {"name": "清补凉", "shop": "街头巷尾随处可见", "price": "8-15元/碗", "desc": "海南甜品，椰奶配各种配料，消暑必备"},
+            {"name": "抱罗粉", "shop": "海南粉店", "price": "10-15元/碗", "desc": "海南特色米粉，汤粉/腌粉两种"},
+            {"name": "文昌鸡", "shop": "龙泉人文昌鸡", "price": "60-100元/份", "desc": "海南四大名菜之首，皮脆肉嫩"},
+            {"name": "芒果/椰子", "shop": "水果市场", "price": "芒果3-8元/斤，椰子5-10元/个", "desc": "热带水果便宜新鲜，必吃"}
+        ],
+        "hotels": [
+            {"name": "三亚湾经济型酒店", "area": "三亚湾", "priceEco": "150-300", "priceComfort": "300-500", "priceLuxury": "500-800", "tip": "看日落方便，性价比最高区域"},
+            {"name": "亚龙湾度假酒店", "area": "亚龙湾", "priceEco": "400-600", "priceComfort": "600-1200", "priceLuxury": "1200-3000", "tip": "一线海景，私属沙滩，度假首选"},
+            {"name": "海棠湾免税店附近酒店", "area": "海棠湾", "priceEco": "300-500", "priceComfort": "500-1000", "priceLuxury": "1000-2500", "tip": "近免税店，适合购物+度假"}
+        ],
+        "tips": [
+            "海鲜去第一市场买，自己选好找店加工，比餐厅便宜一半",
+            "蜈支洲岛提前在公众号购票，旺季现场排队很久",
+            "防晒霜SPF50+必备，紫外线极强，两小时补涂一次",
+            "打车用滴滴/高德，不要坐路边黑车",
+            "椰子鸡推荐嗲嗲的椰子鸡，本地人常去",
+            "免税店海棠湾最大，提前在'海南离岛免税'小程序下单"
+        ],
+        "packing": ["防晒霜SPF50+", "墨镜", "泳衣", "沙滩巾", "薄外套（空调冷）", "拖鞋", "防水手机袋", "驱蚊液"]
+    },
+    "张家界": {
+        "name": "张家界", "subtitle": "奇峰三千·秀水八百", "days": 3, "theme": "自然奇观",
+        "bestSeason": "春秋", "seasonNote": "4-6月和9-11月最佳，夏季多雨但凉爽",
+        "transport": [
+            {"from": "北京", "to": "张家界", "type": "飞机", "detail": "直飞约3小时，机票500-1200元", "price": "800"},
+            {"from": "上海", "to": "张家界", "type": "飞机", "detail": "直飞约2.5小时，机票400-1000元", "price": "600"},
+            {"from": "长沙", "to": "张家界", "type": "动车", "detail": "G6464等，约3小时，二等座约¥125", "price": "125"}
+        ],
+        "localTransport": "景区内有环保车（含在门票内）。市区到景区约30分钟车程，打车约40元。",
+        "attractions": [
+            {"name": "天门山", "ticket": "¥278（含索道+环保车）", "time": "8:00-17:00", "tip": "天门洞、玻璃栈道、鬼谷栈道，索道7455米世界最长"},
+            {"name": "张家界国家森林公园", "ticket": "¥225（4日有效）", "time": "7:00-18:00", "tip": "袁家界（阿凡达悬浮山原型）、天子山、金鞭溪，至少1-2天"},
+            {"name": "玻璃栈道（天门山）", "ticket": "含在天门山门票内", "time": "同天门山", "tip": "悬挂在悬崖上，胆小慎入！鞋套费¥5"},
+            {"name": "百龙天梯", "ticket": "¥65（单程）", "time": "8:00-17:00", "tip": "世界最高户外电梯，326米直上袁家界"},
+            {"name": "金鞭溪", "ticket": "含在森林公园门票内", "time": "全天", "tip": "峡谷徒步7.5公里，沿途溪水清澈，猕猴出没"},
+            {"name": "大峡谷玻璃桥", "ticket": "¥128", "time": "8:00-17:00", "tip": "横跨峡谷，透明玻璃，需提前预约"}
+        ],
+        "foods": [
+            {"name": "三下锅", "shop": "胡师傅三下锅、寨子里的钵钵", "price": "40-60元/份", "desc": "张家界特色，三种食材一锅炖，推荐肥肠+猪肚+牛肚"},
+            {"name": "土家腊肉", "shop": "武陵源区土家餐馆", "price": "35-50元/份", "desc": "土家族传统腌腊肉，烟熏味浓郁"},
+            {"name": "葛根粉", "shop": "景区及市区均有售", "price": "10-15元/碗", "desc": "野生葛根磨制，清热解暑"},
+            {"name": "酸萝卜", "shop": "街头小吃", "price": "5-8元/份", "desc": "土家族腌萝卜，酸辣爽口"},
+            {"name": "打鼓皮", "shop": "张家界本地餐馆", "price": "35-55元/份", "desc": "土家族特色菜，牛肉配辣椒爆炒"},
+            {"name": "血豆腐", "shop": "武陵源餐馆", "price": "20-35元/份", "desc": "土家族传统美食，豆腐配猪血蒸制"}
+        ],
+        "hotels": [
+            {"name": "武陵源区经济酒店", "area": "武陵源", "priceEco": "120-200", "priceComfort": "200-400", "priceLuxury": "400-700", "tip": "近景区入口，方便第二天进山"},
+            {"name": "张家界市区酒店", "area": "市区", "priceEco": "100-180", "priceComfort": "180-300", "priceLuxury": "300-600", "tip": "天门山在市区，住市区方便游览天门山"},
+            {"name": "景区内客栈（丁香榕村）", "area": "景区内", "priceEco": "100-200", "priceComfort": "200-400", "priceLuxury": "400-800", "tip": "住景区内可多玩一天，但条件简单"}
+        ],
+        "tips": [
+            "张家界国家森林公园至少安排2天，别压缩成1天",
+            "天门山和森林公园是两个不同景区，分别买票",
+            "山上天气变化快，带雨衣比雨伞方便",
+            "穿防滑运动鞋，山路多台阶",
+            "金鞭溪有猕猴，不要喂食和挑逗",
+            "旺季提前在公众号预约门票，尤其是玻璃桥"
+        ],
+        "packing": ["防滑运动鞋", "雨衣", "薄外套（山上凉）", "防晒霜", "充电宝", "少量零食和水"]
+    },
+    "拉萨": {
+        "name": "拉萨", "subtitle": "日光之城·雪域圣地", "days": 5, "theme": "藏传佛教",
+        "bestSeason": "夏秋", "seasonNote": "6-10月最佳，含氧量最高。冬季太冷且部分景点关闭",
+        "transport": [
+            {"from": "北京", "to": "拉萨", "type": "飞机", "detail": "直飞约4.5小时，机票800-2000元", "price": "1400"},
+            {"from": "上海", "to": "拉萨", "type": "飞机", "detail": "经停约7-8小时，机票600-1800元", "price": "1200"},
+            {"from": "成都", "to": "拉萨", "type": "飞机", "detail": "直飞约2.5小时，机票500-1500元", "price": "900"},
+            {"from": "西宁", "to": "拉萨", "type": "火车", "detail": "Z6801，约21小时，硬卧¥495/软卧¥781", "price": "495"}
+        ],
+        "localTransport": "市区打车起步价10元，布达拉宫到大昭寺步行15分钟。去纳木错需包车或报团。",
+        "attractions": [
+            {"name": "布达拉宫", "ticket": "¥200（旺季）", "time": "9:00-16:00（限时1小时）", "tip": "世界海拔最高宫殿，提前一天在'布达拉宫票务'公众号预约"},
+            {"name": "大昭寺", "ticket": "¥85", "time": "9:00-18:00", "tip": "藏传佛教圣地，寺前磕长头的朝圣者震撼人心"},
+            {"name": "八廓街", "ticket": "免费", "time": "全天", "tip": "环绕大昭寺的转经道，藏式建筑和唐卡店集中"},
+            {"name": "纳木错", "ticket": "¥120（旺季）", "time": "全天", "tip": "西藏三大圣湖之一，海拔4718米，建议报一日游团"},
+            {"name": "色拉寺", "ticket": "¥50", "time": "9:00-16:00", "tip": "辩经非常有名，周一至周五下午3点可观看"},
+            {"name": "哲蚌寺", "ticket": "¥60", "time": "9:00-16:00", "tip": "拉萨最大寺庙，雪顿节展佛在此举行"}
+        ],
+        "foods": [
+            {"name": "藏面", "shop": "刚吉餐厅、光明港琼甜茶馆", "price": "8-12元/碗", "desc": "碱面配牦牛肉汤，藏族日常主食"},
+            {"name": "甜茶", "shop": "光明港琼甜茶馆", "price": "1元/杯", "desc": "拉萨必体验！甜奶茶，本地人社交场所"},
+            {"name": "酥油茶", "shop": "藏餐馆均有", "price": "5-10元/壶", "desc": "藏族传统饮品，咸味，抗高反"},
+            {"name": "牦牛肉", "shop": "玛吉阿米、刚吉餐厅", "price": "50-80元/份", "desc": "高原牦牛肉，风干牦牛肉是特色零食"},
+            {"name": "糌粑", "shop": "藏餐馆", "price": "8-15元/份", "desc": "青稞面配酥油茶捏成团，藏族主食"},
+            {"name": "酸奶", "shop": "街头酸奶摊", "price": "5-8元/碗", "desc": "牦牛酸奶，酸度很高，加糖吃"}
+        ],
+        "hotels": [
+            {"name": "八廓街附近客栈", "area": "老城区", "priceEco": "100-250", "priceComfort": "250-500", "priceLuxury": "500-1000", "tip": "步行可达大昭寺和八廓街，体验藏式风情"},
+            {"name": "平措康桑酒店", "area": "老城区", "priceEco": "200-350", "priceComfort": "350-600", "priceLuxury": "600-1200", "tip": "网红酒店，有氧气供应，适合初到高原"},
+            {"name": "布达拉宫附近酒店", "area": "布宫周边", "priceEco": "150-300", "priceComfort": "300-550", "priceLuxury": "550-1000", "tip": "近距离欣赏布宫，部分房间可见布宫"}
+        ],
+        "tips": [
+            "第一天到拉萨不要洗澡洗头，避免感冒引发高反",
+            "提前3天吃红景天，到拉萨后多喝水少运动",
+            "布达拉宫每天限流，必须提前预约，旺季一票难求",
+            "纳木错海拔4718米，有高反风险，建议第三天以后再去",
+            "尊重藏族文化：不要摸头、不要踩门槛、顺时针转经",
+            "甜茶馆是体验当地生活最好的地方，推荐光明港琼"
+        ],
+        "packing": ["防晒霜SPF50+", "墨镜", "保暖外套（早晚温差大）", "保温杯", "红景天（提前吃）", "氧气瓶/氧气袋", "润唇膏", "保湿霜", "帽子"]
+    }
+}
+
+# 别名映射
+ALIAS_MAP = {
+    "东北": "东北赏雪", "东北赏雪": "东北赏雪", "哈尔滨": "东北赏雪", "长白山": "东北赏雪",
+    "威海": "东北赏雪", "烟台": "东北赏雪", "横道河子": "东北赏雪",
+    "云南": "云南大理丽江", "大理": "云南大理丽江", "丽江": "云南大理丽江",
+    "大理丽江": "云南大理丽江", "云南大理": "云南大理丽江", "云南丽江": "云南大理丽江",
+    "桂林": "桂林", "阳朔": "桂林", "漓江": "桂林", "龙脊": "桂林", "龙脊梯田": "桂林",
+    "成都": "成都", "重庆": "成都", "四川": "成都",
+    "西安": "西安", "长安": "西安", "兵马俑": "西安",
+    "厦门": "厦门", "鼓浪屿": "厦门", "曾厝垵": "厦门", "福建": "厦门",
+    "北京": "北京", "故宫": "北京", "长城": "北京", "首都": "北京",
+    "三亚": "三亚", "海南": "三亚", "海南三亚": "三亚", "亚龙湾": "三亚",
+    "张家界": "张家界", "天门山": "张家界", "武陵源": "张家界", "湖南": "张家界",
+    "拉萨": "拉萨", "西藏": "拉萨", "布达拉宫": "拉萨", "西藏拉萨": "拉萨", "日喀则": "拉萨",
+}
+
+# 目的地的标签和简介（供 /api/destinations 使用）
+DESTINATION_META = {
+    "桂林": {
+        "aliases": ["阳朔", "漓江", "龙脊梯田"],
+        "description": "山水甲天下，漓江竹筏、龙脊梯田、阳朔西街",
+        "tags": ["山水", "自然", "竹筏", "梯田", "米粉"]
+    },
+    "东北赏雪": {
+        "aliases": ["哈尔滨", "长白山", "威海", "烟台", "横道河子"],
+        "description": "冬季赏雪之旅，冰雪大世界、天池、俄式小镇",
+        "tags": ["冰雪", "温泉", "海鲜", "俄式", "冬季"]
+    },
+    "成都": {
+        "aliases": ["重庆", "四川"],
+        "description": "天府之国美食之都，大熊猫、火锅、宽窄巷子",
+        "tags": ["美食", "熊猫", "火锅", "古街", "休闲"]
+    },
+    "云南大理丽江": {
+        "aliases": ["大理", "丽江", "洱海", "玉龙雪山"],
+        "description": "苍山洱海古城雪山，民族风情与自然美景",
+        "tags": ["古城", "雪山", "洱海", "民族", "鲜花饼"]
+    },
+    "西安": {
+        "aliases": ["长安", "兵马俑"],
+        "description": "千年古都丝路起点，兵马俑、回民街、城墙",
+        "tags": ["历史", "古都", "美食", "博物馆", "城墙"]
+    },
+    "厦门": {
+        "aliases": ["鼓浪屿", "曾厝垵", "福建"],
+        "description": "海上花园文艺之城，鼓浪屿、南普陀、环岛路",
+        "tags": ["海岛", "文艺", "海鲜", "古寺", "沙滩"]
+    },
+    "北京": {
+        "aliases": ["故宫", "长城", "首都"],
+        "description": "首都千年帝都，故宫、长城、颐和园",
+        "tags": ["历史", "故宫", "长城", "烤鸭", "胡同"]
+    },
+    "三亚": {
+        "aliases": ["海南", "亚龙湾", "海棠湾"],
+        "description": "东方夏威夷热带天堂，亚龙湾、蜈支洲岛、免税店",
+        "tags": ["海岛", "度假", "潜水", "免税", "热带"]
+    },
+    "张家界": {
+        "aliases": ["天门山", "武陵源", "湖南"],
+        "description": "奇峰三千秀水八百，天门山、玻璃桥、金鞭溪",
+        "tags": ["山峰", "玻璃桥", "自然", "徒步", "峡谷"]
+    },
+    "拉萨": {
+        "aliases": ["西藏", "布达拉宫", "日喀则"],
+        "description": "日光之城雪域圣地，布达拉宫、大昭寺、纳木错",
+        "tags": ["藏传佛教", "高原", "雪山", "朝圣", "文化"]
+    }
+}
+
+# ============================================================
+# 搜索模块 - 使用 DuckDuckGo API 联网搜索
+# ============================================================
+
+def search_web(query, timeout=10):
+    """
+    使用 DuckDuckGo Instant Answer API 搜索
+    返回: [{"title": ..., "snippet": ..., "url": ...}, ...]
+    """
+    try:
+        # 使用 DuckDuckGo HTML 版本搜索
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        resp = requests.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": query},
+            headers=headers,
+            timeout=timeout
+        )
+        resp.raise_for_status()
+        results = []
+        # 解析 DuckDuckGo HTML 结果
+        # 搜索结果在 class="result" 的 div 中
+        # 提取结果块
+        blocks = re.findall(r'<div class="result__body">(.*?)</div>\s*</div>', resp.text, re.DOTALL)
+        for block in blocks[:8]:
+            title_match = re.search(r'class="result__a"[^>]*>(.*?)</a>', block, re.DOTALL)
+            snippet_match = re.search(r'class="result__snippet"[^>]*>(.*?)</[^>]+>', block, re.DOTALL)
+            url_match = re.search(r'class="result__url"[^>]*>(.*?)</[^>]+>', block, re.DOTALL)
+            if title_match or snippet_match:
+                title = re.sub(r'<[^>]+>', '', title_match.group(1)).strip() if title_match else ""
+                snippet = re.sub(r'<[^>]+>', '', snippet_match.group(1)).strip() if snippet_match else ""
+                url = re.sub(r'<[^>]+>', '', url_match.group(1)).strip() if url_match else ""
+                if title or snippet:
+                    results.append({
+                        "title": title,
+                        "snippet": snippet,
+                        "url": url
+                    })
+        return results
+    except Exception as e:
+        print(f"[搜索错误] query={query}, error={e}")
+        return []
+
+
+def extract_prices(text):
+    """从文本中提取价格信息"""
+    patterns = [
+        r'[¥￥](\d+(?:\.\d+)?)\s*(?:元|/人|/份|/碗|/个|每)?',
+        r'(\d+(?:\.\d+)?)\s*元(?:/人|/份|/碗|/个|每|左右|约)?',
+        r'(\d+(?:-\d+)?)\s*元',
+    ]
+    prices = []
+    for p in patterns:
+        matches = re.findall(p, text)
+        prices.extend(matches)
+    return list(set(prices))[:5]
+
+
+def extract_times(text):
+    """从文本中提取时间信息"""
+    patterns = [
+        r'\d{1,2}[:：]\d{2}\s*[-~—]\s*\d{1,2}[:：]\d{2}',
+        r'全天',
+        r'约?\d+小时',
+        r'\d{1,2}:\d{2}(?:-\d{1,2}:\d{2})?',
+    ]
+    times = []
+    for p in patterns:
+        matches = re.findall(p, text)
+        times.extend(matches)
+    return list(set(times))[:5]
+
+
+def _search_single_category(args):
+    """
+    搜索单个类别的辅助函数，供并发调用
+    返回: (category, results, sources)
+    """
+    query, category, destination, origin = args
+    print(f"[搜索] 开始: category={category}, query={query}")
+    try:
+        results = search_web(query, timeout=SEARCH_TIMEOUT)
+        category_results = []
+        sources = []
+        for r in results:
+            sources.append({"url": r.get("url", ""), "title": r.get("title", ""), "query": query})
+            text = f"{r.get('title', '')} {r.get('snippet', '')}"
+
+            if category == "attractions":
+                prices = extract_prices(text)
+                times = extract_times(text)
+                category_results.append({
+                    "name": r.get("title", "")[:30],
+                    "ticket": f"¥{prices[0]}" if prices else "请查询官网",
+                    "time": times[0] if times else "请查询官网",
+                    "tip": r.get("snippet", "")[:100],
+                    "source": r.get("url", "")
+                })
+
+            elif category == "foods":
+                prices = extract_prices(text)
+                category_results.append({
+                    "name": r.get("title", "")[:20],
+                    "shop": r.get("title", "")[:30],
+                    "price": f"¥{prices[0]}" if prices else "请查询",
+                    "desc": r.get("snippet", "")[:80],
+                    "source": r.get("url", "")
+                })
+
+            elif category == "hotels":
+                prices = extract_prices(text)
+                category_results.append({
+                    "name": r.get("title", "")[:25],
+                    "area": destination,
+                    "priceEco": prices[0] if prices else "请查询",
+                    "priceComfort": prices[1] if len(prices) > 1 else prices[0] if prices else "请查询",
+                    "priceLuxury": prices[2] if len(prices) > 2 else "请查询",
+                    "tip": r.get("snippet", "")[:80],
+                    "source": r.get("url", "")
+                })
+
+            elif category == "transport":
+                prices = extract_prices(text)
+                times = extract_times(text)
+                category_results.append({
+                    "from": origin,
+                    "to": destination,
+                    "type": "请查看详情",
+                    "detail": r.get("snippet", "")[:80],
+                    "price": prices[0] if prices else "请查询",
+                    "source": r.get("url", "")
+                })
+
+            elif category == "tips":
+                category_results.append(r.get("snippet", "")[:100])
+
+        print(f"[搜索] 完成: category={category}, results={len(category_results)}")
+        return (category, category_results, sources)
+    except Exception as e:
+        print(f"[搜索异常] {category}: {e}")
+        return (category, [], [])
+
+
+def search_destination_info(destination, origin, days):
+    """
+    对指定目的地进行多维度并发搜索，返回结构化数据
+    使用 ThreadPoolExecutor 并发执行5个搜索查询
+    """
+    info = {
+        "attractions": [],
+        "foods": [],
+        "hotels": [],
+        "transport": [],
+        "tips": [],
+        "sources": []
+    }
+
+    search_queries = [
+        (f"{destination} 必去景点 攻略 2025 2026", "attractions", destination, origin),
+        (f"{destination} 美食推荐 真实店名 小红书 2025", "foods", destination, origin),
+        (f"{destination} 酒店推荐 携程 真实 2025", "hotels", destination, origin),
+        (f"{origin}到{destination} 交通 火车飞机 2025", "transport", destination, origin),
+        (f"{destination} 旅游注意事项 避坑 小红书", "tips", destination, origin),
+    ]
+
+    # 检查缓存：对每个类别分别查缓存
+    uncached_queries = []
+    for query, category, dest, orig in search_queries:
+        cached = get_cached_results(dest, category)
+        if cached is not None:
+            info[category] = cached["results"]
+            info["sources"].extend(cached.get("sources", []))
+            print(f"[缓存] 命中类别 {category}，跳过搜索")
+        else:
+            uncached_queries.append((query, category, dest, orig))
+
+    # 并发搜索未缓存的内容
+    if uncached_queries:
+        print(f"[搜索] 并发搜索 {len(uncached_queries)} 个类别，总超时 {TOTAL_SEARCH_TIMEOUT}s")
+        start_time = time.time()
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            futures = {
+                executor.submit(_search_single_category, args): args[1]
+                for args in uncached_queries
+            }
+            try:
+                for future in as_completed(futures, timeout=TOTAL_SEARCH_TIMEOUT):
+                    if time.time() - start_time > TOTAL_SEARCH_TIMEOUT:
+                        print(f"[搜索] 总超时 {TOTAL_SEARCH_TIMEOUT}s，停止等待剩余结果")
+                        break
+                    category, results, sources = future.result()
+                    info[category] = results
+                    info["sources"].extend(sources)
+                    # 写入缓存
+                    set_cached_results(destination, category, {
+                        "results": results,
+                        "sources": sources
+                    })
+            except Exception as e:
+                print(f"[搜索] 并发搜索异常: {e}")
+
+    print(f"[搜索] {destination} 搜索完成: 景点={len(info['attractions'])}, 美食={len(info['foods'])}, 酒店={len(info['hotels'])}, 交通={len(info['transport'])}, 贴士={len(info['tips'])}")
+    return info
+
+
+def build_searched_data(destination, origin, days, search_info):
+    """
+    将搜索结果转换为内置数据库格式
+    """
+    data = {
+        "name": destination,
+        "subtitle": f"{destination}旅游攻略",
+        "days": days,
+        "theme": "自由行",
+        "bestSeason": "全年",
+        "seasonNote": "建议出行前查看当地天气预报",
+        "transport": [],
+        "localTransport": f"建议使用当地公交、地铁、网约车出行",
+        "attractions": [],
+        "foods": [],
+        "hotels": [],
+        "tips": [],
+        "packing": ["舒适步行鞋", "防晒霜", "充电宝", "雨伞", "身份证", "少量现金"]
+    }
+
+    # 处理交通
+    if search_info["transport"]:
+        for t in search_info["transport"][:5]:
+            data["transport"].append({
+                "from": t["from"],
+                "to": t["to"],
+                "type": t["type"],
+                "detail": t["detail"],
+                "price": t["price"]
+            })
+    else:
+        data["transport"].append({
+            "from": origin,
+            "to": destination,
+            "type": "请查询12306/携程",
+            "detail": f"建议通过12306 APP查询火车或携程查询航班",
+            "price": "请查询"
+        })
+
+    # 处理景点
+    if search_info["attractions"]:
+        for a in search_info["attractions"][:8]:
+            data["attractions"].append({
+                "name": a["name"],
+                "ticket": a["ticket"],
+                "time": a["time"],
+                "tip": a["tip"]
+            })
+    else:
+        data["attractions"].append({
+            "name": f"{destination}热门景点",
+            "ticket": "请查询官网",
+            "time": "请查询官网",
+            "tip": "建议在携程/马蜂窝查看当地热门景点和评价"
+        })
+
+    # 处理美食
+    if search_info["foods"]:
+        for f in search_info["foods"][:6]:
+            data["foods"].append({
+                "name": f["name"],
+                "shop": f["shop"],
+                "price": f["price"],
+                "desc": f["desc"]
+            })
+    else:
+        data["foods"].append({
+            "name": f"{destination}特色美食",
+            "shop": "请查看大众点评/小红书",
+            "price": "请查询",
+            "desc": "建议在大众点评或小红书搜索当地特色美食"
+        })
+
+    # 处理酒店
+    if search_info["hotels"]:
+        for h in search_info["hotels"][:4]:
+            data["hotels"].append({
+                "name": h["name"],
+                "area": h["area"],
+                "priceEco": h["priceEco"],
+                "priceComfort": h["priceComfort"],
+                "priceLuxury": h["priceLuxury"],
+                "tip": h["tip"]
+            })
+    else:
+        data["hotels"].append({
+            "name": "请通过携程/美团搜索酒店",
+            "area": destination,
+            "priceEco": "请查询",
+            "priceComfort": "请查询",
+            "priceLuxury": "请查询",
+            "tip": "建议选择交通便利、评价4.5分以上的酒店"
+        })
+
+    # 处理贴士
+    if search_info["tips"]:
+        data["tips"] = [t for t in search_info["tips"][:6] if t]
+    else:
+        data["tips"] = [
+            "热门景点建议提前1-3天预约购票",
+            "不要轻信路边'低价一日游'，多为黑团会强制购物",
+            "景区买东西先问价，避免'天价'纠纷",
+            "带学生证可享半价优惠"
+        ]
+
+    return data
+
+
+# ============================================================
+# 预算计算模块
+# ============================================================
+
+def parse_price(price_str):
+    """
+    解析价格字符串为数字
+    支持: "150-200", "750", "请查询", "¥215/人" 等格式
+    返回数值或 None
+    """
+    if not price_str or price_str in ("请查询", "见详情", "-", ""):
+        return None
+    # 去掉 ¥ 符号和 /人 等后缀
+    cleaned = re.sub(r'[¥￥/人/份/碗/个每左右约]', '', str(price_str))
+    cleaned = cleaned.strip()
+    # 处理范围格式 "150-200" 取中值
+    if '-' in cleaned:
+        parts = cleaned.split('-')
+        try:
+            low = float(parts[0].strip())
+            high = float(parts[1].strip())
+            return (low + high) / 2
+        except (ValueError, IndexError):
+            return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def calculate_budget_detail(dest_data_list, budget_level, days):
+    """
+    根据实际数据计算详细预算明细
+    budget_level: "经济" / "舒适" / "轻奢"
+    返回: {
+        "transport": {...},
+        "hotel": {...},
+        "food": {...},
+        "tickets": {...},
+        "other": {...},
+        "total": number,
+        "total_range": "xxx-xxx元",
+        "breakdown_table": [...]
+    }
+    """
+    # 餐饮每日标准
+    food_daily = {"经济": 50, "舒适": 100, "轻奢": 200}
+    # 其他杂费每日标准
+    other_daily = {"经济": 30, "舒适": 50, "轻奢": 100}
+
+    total_transport = 0
+    total_hotel = 0
+    total_food = 0
+    total_tickets = 0
+    total_other = 0
+    breakdown = []
+
+    for d in dest_data_list:
+        d_days = d.get("days", days)
+        dest_name = d["name"]
+
+        # --- 交通费用 ---
+        transport_cost = 0
+        transport_detail = "请查询"
+        if d.get("transport"):
+            t = d["transport"][0]
+            p = parse_price(t.get("price", ""))
+            if p:
+                transport_cost = p
+                transport_detail = f"¥{int(p)}"
+            else:
+                transport_detail = t.get("detail", "请查询")[:30]
+        total_transport += transport_cost
+        breakdown.append({"destination": dest_name, "category": "交通", "amount": int(transport_cost), "detail": transport_detail})
+
+        # --- 住宿费用 ---
+        hotel_cost = 0
+        hotel_detail = "请查询"
+        if d.get("hotels"):
+            h = d["hotels"][0]
+            if budget_level == "经济":
+                price_str = h.get("priceEco", "请查询")
+            elif budget_level == "轻奢":
+                price_str = h.get("priceLuxury", "请查询")
+            else:
+                price_str = h.get("priceComfort", "请查询")
+            p = parse_price(price_str)
+            if p:
+                hotel_cost = p * d_days
+                hotel_detail = f"¥{int(p)}/晚 x {d_days}晚"
+            else:
+                hotel_detail = f"请查询 x {d_days}晚"
+        total_hotel += hotel_cost
+        breakdown.append({"destination": dest_name, "category": "住宿", "amount": int(hotel_cost), "detail": hotel_detail})
+
+        # --- 餐饮费用 ---
+        food_cost = food_daily.get(budget_level, 100) * d_days
+        food_detail = f"¥{food_daily.get(budget_level, 100)}/天 x {d_days}天"
+        total_food += food_cost
+        breakdown.append({"destination": dest_name, "category": "餐饮", "amount": food_cost, "detail": food_detail})
+
+        # --- 门票费用 ---
+        ticket_cost = 0
+        ticket_items = []
+        if d.get("attractions"):
+            for a in d["attractions"]:
+                ticket_str = a.get("ticket", "免费")
+                if "免费" in ticket_str:
+                    continue
+                # 提取门票中的数字
+                prices = extract_prices(ticket_str)
+                if prices:
+                    for p_str in prices:
+                        p = parse_price(p_str)
+                        if p:
+                            ticket_cost += p
+                            ticket_items.append(f"{a['name']}¥{int(p)}")
+        if ticket_items:
+            ticket_detail = "、".join(ticket_items[:3])
+            if len(ticket_items) > 3:
+                ticket_detail += f" 等{len(ticket_items)}项"
+        else:
+            ticket_detail = "免费或请查询"
+        total_tickets += ticket_cost
+        breakdown.append({"destination": dest_name, "category": "门票", "amount": int(ticket_cost), "detail": ticket_detail})
+
+        # --- 其他费用 ---
+        other_cost = other_daily.get(budget_level, 50) * d_days
+        other_detail = f"¥{other_daily.get(budget_level, 50)}/天 x {d_days}天（市内交通/购物/杂费）"
+        total_other += other_cost
+        breakdown.append({"destination": dest_name, "category": "其他", "amount": other_cost, "detail": other_detail})
+
+    grand_total = total_transport + total_hotel + total_food + total_tickets + total_other
+    # 预算范围：估算值的80%-120%
+    low = int(grand_total * 0.8)
+    high = int(grand_total * 1.2)
+
+    return {
+        "transport": int(total_transport),
+        "hotel": int(total_hotel),
+        "food": int(total_food),
+        "tickets": int(total_tickets),
+        "other": int(total_other),
+        "total": grand_total,
+        "total_range": f"{low}-{high}元",
+        "breakdown_table": breakdown
+    }
+
+
+# ============================================================
+# HTML 攻略生成模板
+# ============================================================
+
+def generate_guide_html(dest_data_list, days, origin, budget, season):
+    """
+    根据目的地数据列表生成完整攻略HTML
+    """
+    budget_map = {"经济": "经济型", "comfort": "舒适型", "舒适": "舒适型", "luxury": "轻奢型", "轻奢": "轻奢型"}
+    budget_label = budget_map.get(budget, "舒适型")
+    budget_key = "经济" if "经济" in budget else ("轻奢" if "轻奢" in budget or "luxury" in budget else "舒适")
+    season_label = season or "全年"
+
+    title = " · ".join([d["name"] for d in dest_data_list])
+    subtitle = " · ".join([d.get("subtitle", "") for d in dest_data_list if d.get("subtitle")]) or f"{days}天自由行攻略"
+
+    # 使用新的预算计算模块
+    budget_detail = calculate_budget_detail(dest_data_list, budget_key, days)
+    total_budget_eco_detail = calculate_budget_detail(dest_data_list, "经济", days)
+    total_budget_comfort_detail = calculate_budget_detail(dest_data_list, "舒适", days)
+    total_budget_luxury_detail = calculate_budget_detail(dest_data_list, "轻奢", days)
+
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+
+    html_parts = []
+    html_parts.append(f'''<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{title}旅游攻略</title>
+<style>
+:root{{--bg:#f7f8fa;--bg2:#eef0f4;--ink:#1a1a2e;--muted:#6b7280;--rule:#d1d5db;--accent:#1e6f5c;--accent2:#c0392b;--font:'WorkSans','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif;--font-serif:'Lora','Noto Serif CJK SC',serif;--max:960px}}
+*,*::before,*::after{{box-sizing:border-box;margin:0;padding:0}}
+html{{font-size:16px;scroll-behavior:smooth}}
+body{{font-family:var(--font);color:var(--ink);background:var(--bg);line-height:1.7;padding:0}}
+article.page{{max-width:var(--max);margin:0 auto;background:#fff;min-height:100vh}}
+.hero{{position:relative;min-height:420px;overflow:hidden;background:linear-gradient(135deg,#1e6f5c 0%,#2a9d6e 50%,#1e6f5c 100%);display:flex;align-items:flex-end}}
+.hero-content{{position:relative;z-index:2;padding:3rem 2.5rem;color:#fff;width:100%}}
+.hero-badge{{display:inline-block;background:var(--accent2);color:#fff;font-size:.75rem;padding:.25rem .8rem;border-radius:20px;margin-bottom:.8rem;font-weight:600}}
+.hero-content h1{{font-family:var(--font-serif);font-size:2.4rem;font-weight:700;text-shadow:0 2px 8px rgba(0,0,0,.4);margin-bottom:.5rem}}
+.hero-content .subtitle{{font-size:1rem;opacity:.9;font-weight:300}}
+.toc-bar{{position:sticky;top:0;z-index:100;background:#fff;border-bottom:2px solid var(--accent);display:flex;overflow-x:auto;padding:0;box-shadow:0 2px 8px rgba(0,0,0,.08)}}
+.toc-bar a{{flex-shrink:0;padding:.7rem 1.2rem;font-size:.82rem;font-weight:600;color:var(--ink);text-decoration:none;border-bottom:3px solid transparent;transition:all .2s}}
+.toc-bar a:hover,.toc-bar a.active{{color:var(--accent);border-bottom-color:var(--accent)}}
+.content{{padding:2rem 2.5rem}}
+.section{{margin-bottom:3rem}}
+.section-title{{font-family:var(--font-serif);font-size:1.4rem;font-weight:700;color:var(--ink);margin-bottom:1rem;display:flex;align-items:center;gap:.5rem;padding-bottom:.5rem;border-bottom:2px solid var(--accent)}}
+.section-intro{{font-size:.9rem;color:var(--muted);margin-bottom:1.2rem;line-height:1.7}}
+h3{{font-size:1.05rem;font-weight:700;color:var(--ink);margin:1.5rem 0 .8rem;padding-left:.8rem;border-left:4px solid var(--accent)}}
+.table-wrap{{overflow-x:auto;overflow-y:auto;max-height:600px;margin:1rem 0;border-radius:8px;border:1px solid var(--rule)}}
+table{{width:100%;border-collapse:collapse;font-size:.82rem}}
+thead{{position:sticky;top:0;z-index:10}}
+thead th{{background:var(--accent);color:#fff;padding:.6rem .7rem;text-align:left;font-weight:600;white-space:nowrap;border:1px solid var(--accent)}}
+tbody td{{padding:.5rem .7rem;border:1px solid var(--rule);vertical-align:top}}
+tbody tr:nth-child(even){{background:#f8f9fa}}
+tbody tr:hover{{background:#eef7f3}}
+.day-header{{background:#e8f5e9!important;font-weight:700;color:var(--accent);font-size:.85rem}}
+.tag{{display:inline-block;padding:.15rem .5rem;border-radius:10px;font-size:.72rem;font-weight:600}}
+.tag-green{{background:#e8f5e9;color:#2e7d32}}
+.tag-red{{background:#fce4ec;color:#c62828}}
+.tag-blue{{background:#e3f2fd;color:#1565c0}}
+.tag-orange{{background:#fff3e0;color:#e65100}}
+.price{{color:var(--accent2);font-weight:700}}
+.card-grid{{display:grid;grid-template-columns:repeat(2,1fr);gap:1rem;margin:1rem 0}}
+.card{{background:var(--bg2);border-radius:10px;overflow:hidden;border:1px solid var(--rule)}}
+.card-body{{padding:1rem}}
+.card h4{{font-size:.95rem;margin-bottom:.4rem;color:var(--ink)}}
+.card p{{font-size:.8rem;color:var(--muted);line-height:1.6}}
+.highlight-box{{background:#fff8e1;border-left:4px solid #f9a825;padding:1rem 1.2rem;border-radius:0 8px 8px 0;margin:1rem 0}}
+.highlight-box.warning{{background:#fce4ec;border-left-color:var(--accent2)}}
+.highlight-box h4{{font-size:.9rem;margin-bottom:.5rem;color:var(--ink)}}
+.highlight-box ul{{padding-left:1.2rem;font-size:.82rem;color:var(--muted);line-height:1.8}}
+.highlight-box li{{margin-bottom:.2rem}}
+.tips-list{{list-style:none;padding:0}}
+.tips-list li{{padding:.5rem 0;font-size:.85rem;border-bottom:1px dashed var(--rule);display:flex;gap:.5rem}}
+.tips-list li:last-child{{border-bottom:none}}
+.timeline{{position:relative;padding-left:2.5rem;margin:1.5rem 0}}
+.timeline::before{{content:'';position:absolute;left:.8rem;top:0;bottom:0;width:3px;background:var(--rule);border-radius:2px}}
+.timeline-item{{position:relative;margin-bottom:2rem}}
+.timeline-item::before{{content:'';position:absolute;left:-2rem;top:.4rem;width:14px;height:14px;border-radius:50%;background:var(--accent);border:3px solid #fff;box-shadow:0 0 0 2px var(--accent)}}
+.timeline-day{{font-size:1.05rem;font-weight:700;color:var(--accent);margin-bottom:.5rem}}
+.timeline-detail{{font-size:.92rem;color:var(--ink);line-height:1.7}}
+.timeline-detail .time{{display:inline-block;background:var(--bg2);padding:.1rem .5rem;border-radius:4px;font-size:.8rem;font-weight:600;color:var(--accent2);margin-right:.3rem}}
+.source-list{{margin-top:1.5rem;padding:1rem;background:var(--bg2);border-radius:8px;font-size:.78rem;color:var(--muted)}}
+.source-list h4{{font-size:.85rem;margin-bottom:.5rem;color:var(--ink)}}
+.source-list li{{margin-bottom:.3rem;word-break:break-all}}
+.source-list a{{color:var(--accent);text-decoration:none}}
+.source-list a:hover{{text-decoration:underline}}
+footer{{background:var(--bg2);padding:2rem 2.5rem;border-top:1px solid var(--rule);font-size:.82rem;color:var(--muted);text-align:center}}
+@media(max-width:768px){{.hero{{min-height:320px}}.hero-content h1{{font-size:1.6rem}}.content{{padding:1.5rem}}.card-grid{{grid-template-columns:1fr}}.toc-bar{{padding:.5rem}}.toc-bar a{{padding:.5rem .8rem;font-size:.78rem}}table{{font-size:.75rem}}thead th,tbody td{{padding:.4rem .5rem}}}}
+@media(max-width:480px){{.hero-content h1{{font-size:1.3rem}}.hero-content{{padding:2rem 1.5rem}}}}
+</style>
+</head>
+<body>
+<article class="page">
+<header class="hero">
+<div class="hero-content">
+<span class="hero-badge">2026 {season_label}版</span>
+<h1>{title}<br>{subtitle}</h1>
+<p class="subtitle">从{origin}出发 · {days}天{budget_label}自由行攻略</p>
+</div>
+</header>
+<nav class="toc-bar">
+<a href="#overview">行程总览</a>
+<a href="#transport">交通</a>
+<a href="#play">游玩</a>
+<a href="#hotel">住宿</a>
+<a href="#food">美食</a>
+<a href="#tickets">门票</a>
+<a href="#tips">实用贴士</a>
+</nav>
+<div class="content">''')
+
+    # ===== Overview =====
+    season_notes = "; ".join([f'{d["name"]}：{d.get("seasonNote", "")}' for d in dest_data_list if d.get("seasonNote")])
+    html_parts.append(f'''
+<section class="section" id="overview">
+<h2 class="section-title">&#128197; 行程总览</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>项目</th><th>详情</th></tr></thead>
+<tbody>
+<tr><td><strong>行程天数</strong></td><td>约{days}天（可根据时间灵活调整）</td></tr>
+<tr><td><strong>路线</strong></td><td>{origin} → {" → ".join([d["name"] for d in dest_data_list])}</td></tr>
+<tr><td><strong>主题</strong></td><td>{"、".join([d.get("theme", "自由行") for d in dest_data_list])}</td></tr>
+<tr><td><strong>出行季节</strong></td><td>{season_label}{"（" + season_notes + "）" if season_notes else ""}</td></tr>
+<tr><td><strong>预估总预算（人均）</strong></td><td><strong>经济型</strong>：{total_budget_eco_detail['total_range']} | <strong>舒适型</strong>：{total_budget_comfort_detail['total_range']} | <strong>轻奢型</strong>：{total_budget_luxury_detail['total_range']}</td></tr>
+<tr><td><strong>预算档次</strong></td><td><span class="tag tag-green">{budget_label}</span></td></tr>
+</tbody>
+</table>
+</div>''')
+
+    # ===== 预算明细表 =====
+    if budget_detail["breakdown_table"]:
+        html_parts.append('''
+<h3>&#128176; 预算明细（{0}）</h3>
+<div class="table-wrap">
+<table>
+<thead><tr><th>目的地</th><th>类别</th><th>费用</th><th>说明</th></tr></thead>
+<tbody>'''.format(budget_label))
+        for item in budget_detail["breakdown_table"]:
+            html_parts.append(f'<tr><td>{item["destination"]}</td><td><span class="tag tag-blue">{item["category"]}</span></td><td class="price">¥{item["amount"]}</td><td>{item["detail"]}</td></tr>')
+        html_parts.append(f'''<tr style="font-weight:700;background:#e8f5e9"><td colspan="2">合计</td><td class="price">¥{budget_detail["total"]}</td><td>预估范围：{budget_detail["total_range"]}（含浮动）</td></tr>''')
+        html_parts.append('''</tbody></table></div>''')
+
+    html_parts.append('</section>')
+
+    # ===== Transport =====
+    html_parts.append('''
+<section class="section" id="transport">
+<h2 class="section-title">&#128663; 交通</h2>
+<p class="section-intro">以下交通信息仅供参考，请以实际购票时为准。推荐使用12306 APP或携程购票。</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>出发</th><th>到达</th><th>方式</th><th>详情</th><th>费用</th></tr></thead>
+<tbody>''')
+
+    for i, d in enumerate(dest_data_list):
+        if d.get("transport"):
+            from_city = origin if i == 0 else (dest_data_list[i-1]["name"] if i > 0 else origin)
+            matched = None
+            for t in d["transport"]:
+                if t["from"] == from_city:
+                    matched = t
+                    break
+            if not matched:
+                matched = d["transport"][0]
+            if matched:
+                html_parts.append(f'<tr><td><strong>{matched["from"]}</strong></td><td><strong>{matched["to"]}</strong></td><td><span class="tag tag-blue">{matched["type"]}</span></td><td>{matched["detail"]}</td><td class="price">{"¥"+matched["price"] if matched.get("price") and matched["price"] != "请查询" else "见详情"}</td></tr>')
+            for t in d["transport"]:
+                if t != matched:
+                    html_parts.append(f'<tr><td><strong>{t["from"]}</strong></td><td><strong>{t["to"]}</strong></td><td><span class="tag tag-green">{t["type"]}</span></td><td>{t["detail"]}</td><td class="price">{"¥"+t["price"] if t.get("price") and t["price"] != "请查询" else "见详情"}</td></tr>')
+        if d.get("localTransport"):
+            html_parts.append(f'<tr class="day-header"><td colspan="5">&#128663; {d["name"]}当地交通</td></tr>')
+            html_parts.append(f'<tr><td colspan="5">{d["localTransport"]}</td></tr>')
+
+    html_parts.append('''</tbody></table></div>''')
+    if len(dest_data_list) > 1:
+        html_parts.append('''<div class="highlight-box"><h4>购票贴士</h4><ul><li>全程推荐12306 APP购票，提前15天放票，热门线路建议提前抢票</li><li>学生证优惠：硬卧半价、部分景点半价，全程可省不少费用</li><li>多目的地出行建议提前规划好中转交通，避免临时买不到票</li></ul></div>''')
+    html_parts.append('</section>')
+
+    # ===== Play =====
+    html_parts.append('''
+<section class="section" id="play">
+<h2 class="section-title">&#127915; 游玩</h2>
+<p class="section-intro">按目的地划分，标注核心景点和游玩建议。</p>''')
+
+    for d in dest_data_list:
+        if d.get("attractions"):
+            html_parts.append(f'<h3>&#127968; {d["name"]}</h3>')
+            html_parts.append('<div class="table-wrap"><table><thead><tr><th>景点</th><th>门票</th><th>开放时间</th><th>游玩建议</th></tr></thead><tbody>')
+            for a in d["attractions"]:
+                html_parts.append(f'<tr><td><strong>{a["name"]}</strong></td><td class="price">{a["ticket"]}</td><td>{a["time"]}</td><td>{a["tip"]}</td></tr>')
+            html_parts.append('</tbody></table></div>')
+
+    html_parts.append('</section>')
+
+    # ===== Itinerary Timeline =====
+    html_parts.append('''
+<section class="section" id="itinerary">
+<h2 class="section-title">&#128197; 推荐行程</h2>''')
+
+    day_count = 0
+    for idx, d in enumerate(dest_data_list):
+        d_days = min(d["days"], days - day_count)
+        if d_days <= 0:
+            continue
+        html_parts.append(f'<h3>&#127968; {d["name"]}（{d_days}天）</h3>')
+        html_parts.append('<div class="timeline">')
+
+        attractions = d.get("attractions", [])
+        foods = d.get("foods", [])
+
+        for day in range(1, d_days + 1):
+            status = ""
+            if day == 1 and idx == 0:
+                status = "（抵达）"
+            elif day == d_days and idx == len(dest_data_list) - 1:
+                status = "（返程）"
+
+            html_parts.append(f'<div class="timeline-item"><div class="timeline-day">Day {day_count + day} · {d["name"]}{status}</div><div class="timeline-detail">')
+
+            if day == 1:
+                html_parts.append(f'<span class="time">上午</span> 抵达{d["name"]}，前往酒店办理入住<br>')
+                if attractions:
+                    html_parts.append(f'<span class="time">下午</span> 游览<strong>{attractions[0]["name"]}</strong>（{attractions[0]["ticket"]}）<br>')
+                if foods:
+                    html_parts.append(f'<span class="time">晚上</span> 品尝<strong>{foods[0]["name"]}</strong>（{foods[0].get("shop", "")}，{foods[0].get("price", "")}）<br>')
+            elif day == d_days and d_days > 1:
+                if len(attractions) > 2:
+                    html_parts.append(f'<span class="time">上午</span> 游览<strong>{attractions[-1]["name"]}</strong>（{attractions[-1]["ticket"]}）<br>')
+                html_parts.append('<span class="time">下午</span> 购买特产、自由活动<br>')
+                if idx < len(dest_data_list) - 1:
+                    html_parts.append('<span class="time">傍晚</span> 前往下一站<br>')
+                else:
+                    html_parts.append('<span class="time">傍晚</span> 返程<br>')
+            else:
+                a_idx = min((day - 1) * 2, len(attractions) - 1)
+                a_idx2 = min(a_idx + 1, len(attractions) - 1)
+                if attractions and a_idx < len(attractions):
+                    html_parts.append(f'<span class="time">上午</span> 游览<strong>{attractions[a_idx]["name"]}</strong>（{attractions[a_idx]["ticket"]}）<br>')
+                if attractions and a_idx2 < len(attractions) and a_idx2 != a_idx:
+                    html_parts.append(f'<span class="time">下午</span> 游览<strong>{attractions[a_idx2]["name"]}</strong>（{attractions[a_idx2]["ticket"]}）<br>')
+                f_idx = min(day, len(foods) - 1) if foods else 0
+                if foods and f_idx < len(foods):
+                    html_parts.append(f'<span class="time">晚上</span> 品尝<strong>{foods[f_idx]["name"]}</strong>（{foods[f_idx].get("shop", "")}）<br>')
+
+            html_parts.append('</div></div>')
+        html_parts.append('</div>')
+        day_count += d_days
+
+    html_parts.append('</section>')
+
+    # ===== Hotels =====
+    html_parts.append('''
+<section class="section" id="hotel">
+<h2 class="section-title">&#127976; 住宿</h2>
+<p class="section-intro">以下酒店均为推荐，价格因季节波动，仅供参考。建议提前1-2周预订。</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>城市</th><th>推荐酒店</th><th>经济型</th><th>舒适型</th><th>轻奢型</th><th>推荐理由</th></tr></thead>
+<tbody>''')
+
+    for d in dest_data_list:
+        if d.get("hotels"):
+            for h in d["hotels"]:
+                def fmt_price(p):
+                    return f"¥{p}" if p and p != "请查询" else "-"
+                html_parts.append(f'<tr><td><strong>{h["area"]}</strong></td><td>{h["name"]}</td><td class="price">{fmt_price(h.get("priceEco",""))}</td><td class="price">{fmt_price(h.get("priceComfort",""))}</td><td class="price">{fmt_price(h.get("priceLuxury",""))}</td><td>{h["tip"]}</td></tr>')
+
+    html_parts.append('''</tbody></table></div>''')
+    html_parts.append('<div class="highlight-box"><h4>住宿贴士</h4><ul>')
+    for d in dest_data_list:
+        for t in d.get("tips", []):
+            if any(kw in t for kw in ["酒店", "住", "预订", "旺季"]):
+                html_parts.append(f'<li>{t}</li>')
+    html_parts.append('<li>旺季和节假日建议提前1-2周预订，价格会上浮</li><li>多看实拍和隔音评价，避免踩雷</li><li>选交通便利的位置，节省时间和交通费</li></ul></div>')
+    html_parts.append('</section>')
+
+    # ===== Food =====
+    html_parts.append('''
+<section class="section" id="food">
+<h2 class="section-title">&#127860; 美食</h2>''')
+
+    for d in dest_data_list:
+        if d.get("foods"):
+            html_parts.append(f'<h3>&#127828; {d["name"]}</h3>')
+            html_parts.append('<div class="card-grid">')
+            for f in d["foods"]:
+                html_parts.append(f'<div class="card"><div class="card-body"><h4>{f["name"]}</h4><p><strong>推荐</strong>：{f["shop"]}<br><strong>价格</strong>：{f["price"]}<br>{f["desc"]}</p></div></div>')
+            html_parts.append('</div>')
+
+    html_parts.append('</section>')
+
+    # ===== Tickets =====
+    html_parts.append('''
+<section class="section" id="tickets">
+<h2 class="section-title">&#127979; 门票信息</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>景点</th><th>门票</th><th>开放时间</th><th>优惠政策</th></tr></thead>
+<tbody>''')
+
+    for d in dest_data_list:
+        if d.get("attractions"):
+            for a in d["attractions"]:
+                html_parts.append(f'<tr><td><strong>{d["name"]} · {a["name"]}</strong></td><td class="price">{a["ticket"]}</td><td>{a["time"]}</td><td>学生证半价（部分景点）</td></tr>')
+
+    html_parts.append('''</tbody></table></div></section>''')
+
+    # ===== Tips =====
+    html_parts.append('''
+<section class="section" id="tips">
+<h2 class="section-title">&#128161; 实用贴士</h2>''')
+
+    all_packing = []
+    for d in dest_data_list:
+        all_packing.extend(d.get("packing", []))
+    unique_packing = list(dict.fromkeys(all_packing))
+
+    if unique_packing:
+        clothing = [p for p in unique_packing if not any(kw in p for kw in ["防晒", "墨镜", "充电", "药", "霜", "液"])]
+        protection = [p for p in unique_packing if any(kw in p for kw in ["防晒", "墨镜", "霜", "液"])]
+        medicine = [p for p in unique_packing if "药" in p]
+        electronics = [p for p in unique_packing if any(kw in p for kw in ["充电", "宝"])]
+
+        html_parts.append('<h3>行前准备清单</h3>')
+        html_parts.append('<div class="table-wrap"><table><thead><tr><th>类别</th><th>必备物品</th></tr></thead><tbody>')
+        html_parts.append('<tr><td>证件</td><td>身份证、学生证（半价优惠）、少量现金</td></tr>')
+        html_parts.append(f'<tr><td>衣物</td><td>{"、".join(clothing) if clothing else "根据目的地气候准备"}</td></tr>')
+        html_parts.append(f'<tr><td>防护</td><td>{"、".join(protection) if protection else "防晒霜、墨镜"}</td></tr>')
+        html_parts.append(f'<tr><td>药品</td><td>{"、".join(medicine) if medicine else "肠胃药、感冒药、创可贴"}</td></tr>')
+        html_parts.append(f'<tr><td>电子</td><td>{"、".join(electronics) if electronics else "充电宝、相机"}</td></tr>')
+        html_parts.append('</tbody></table></div>')
+
+    html_parts.append('<h3>避坑指南</h3>')
+    html_parts.append('<div class="highlight-box warning"><h4>实用贴士（来自真实经验）</h4><ul>')
+    for d in dest_data_list:
+        for t in d.get("tips", []):
+            html_parts.append(f'<li>{t}</li>')
+    html_parts.append('<li>不要轻信路边"低价一日游"，多为黑团会强制购物</li>')
+    html_parts.append('<li>景区买东西先问价，避免"天价"纠纷</li>')
+    html_parts.append('<li>带学生证可享半价优惠，全程能省不少</li>')
+    html_parts.append('</ul></div>')
+    html_parts.append('</section>')
+
+    # ===== Footer =====
+    html_parts.append(f'''
+</div>
+<footer>
+<p>本攻略由「旅行攻略生成器」自动生成 · 数据仅供参考，请以实际为准</p>
+<p style="margin-top:.5rem">生成时间：{now}</p>
+</footer>
+</article>
+</body>
+</html>''')
+
+    return "".join(html_parts)
+
+
+# ============================================================
+# Flask 路由
+# ============================================================
+
+@app.route('/')
+def index():
+    """提供前端页面"""
+    return send_from_directory(BASE_DIR, 'index.html')
+
+
+@app.route('/api/health', methods=['GET'])
+def health():
+    """健康检查接口"""
+    return jsonify({
+        "status": "ok",
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "version": "2.0"
+    })
+
+
+@app.route('/api/destinations', methods=['GET'])
+def destinations():
+    """返回内置目的地列表"""
+    dest_list = []
+    for name, meta in DESTINATION_META.items():
+        dest_list.append({
+            "name": name,
+            "subtitle": BUILTIN_DB[name].get("subtitle", ""),
+            "aliases": meta["aliases"],
+            "description": meta["description"],
+            "tags": meta["tags"],
+            "days": BUILTIN_DB[name].get("days", 3),
+            "theme": BUILTIN_DB[name].get("theme", ""),
+            "bestSeason": BUILTIN_DB[name].get("bestSeason", "全年")
+        })
+    return jsonify({"success": True, "destinations": dest_list, "count": len(dest_list)})
+
+
+@app.route('/api/cache/stats', methods=['GET'])
+def cache_stats():
+    """查看缓存统计"""
+    try:
+        stats = get_cache_stats()
+        return jsonify({"success": True, **stats})
+    except Exception as e:
+        print(f"[缓存统计错误] {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/cache/clear', methods=['POST'])
+def cache_clear():
+    """清空缓存"""
+    try:
+        deleted = clear_cache()
+        print(f"[缓存] 已清空 {deleted} 条记录")
+        return jsonify({"success": True, "deleted": deleted})
+    except Exception as e:
+        print(f"[缓存清空错误] {e}")
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.before_request
+def before_request_hook():
+    """请求前处理：限流检查"""
+    client_ip = request.remote_addr or "127.0.0.1"
+    if not check_rate_limit(client_ip):
+        print(f"[限流] IP {client_ip} 请求过于频繁，已拒绝")
+        return jsonify({"success": False, "error": "请求过于频繁，请稍后再试（每分钟最多10次）"}), 429
+
+
+@app.errorhandler(413)
+def request_entity_too_large(error):
+    """请求体过大"""
+    return jsonify({"success": False, "error": "请求数据过大，最大支持1MB"}), 413
+
+
+@app.route('/api/generate', methods=['POST'])
+def generate():
+    """
+    生成旅行攻略
+    接收: destination, days, origin, budget, season
+    返回: success, html, filename
+    """
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify({"success": False, "error": "请求数据为空"}), 400
+
+        destination = sanitize_input(data.get("destination", ""))
+        days = int(data.get("days", 3))
+        origin = sanitize_input(data.get("origin", "北京"))
+        budget = sanitize_input(data.get("budget", "舒适"))
+        season = sanitize_input(data.get("season", ""))
+
+        if not destination:
+            return jsonify({"success": False, "error": "请输入目的地"}), 400
+
+        days = max(1, min(days, 30))
+
+        print(f"[生成] destination={destination}, origin={origin}, days={days}, budget={budget}, season={season}")
+
+        # 解析目的地（支持逗号分隔多个）
+        parts = re.split(r'[,，、\s]+', destination)
+        parts = [p.strip() for p in parts if p.strip()]
+
+        dest_data_list = []
+        seen = set()
+        need_search = False
+
+        for part in parts:
+            key = ALIAS_MAP.get(part, part)
+            if key in BUILTIN_DB and key not in seen:
+                dest_data_list.append(BUILTIN_DB[key])
+                seen.add(key)
+            elif part not in seen:
+                # 需要联网搜索
+                need_search = True
+                seen.add(part)
+
+        # 对未匹配的目的地进行联网搜索
+        search_parts = [p for p in parts if ALIAS_MAP.get(p, p) not in BUILTIN_DB]
+        for sp in search_parts:
+            if sp in seen and sp not in [d["name"] for d in dest_data_list]:
+                print(f"[搜索] 正在搜索 {sp} 的旅游信息...")
+                search_info = search_destination_info(sp, origin, days)
+                dest_data = build_searched_data(sp, origin, days, search_info)
+                dest_data_list.append(dest_data)
+                print(f"[搜索] {sp} 搜索完成，获取到 {len(search_info['attractions'])} 个景点, {len(search_info['foods'])} 个美食")
+
+        if not dest_data_list:
+            return jsonify({"success": False, "error": "未找到目的地信息"}), 404
+
+        # 生成HTML
+        html = generate_guide_html(dest_data_list, days, origin, budget, season)
+        safe_name = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fa5]', '-', destination)
+        filename = f"{safe_name}{days}天自由行攻略.html"
+
+        print(f"[生成] 攻略生成成功: {filename}")
+        return jsonify({
+            "success": True,
+            "html": html,
+            "filename": filename
+        })
+
+    except Exception as e:
+        print(f"[错误] generate: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({"success": False, "error": f"生成失败：{str(e)}"}), 500
+
+
+if __name__ == '__main__':
+    # 初始化缓存数据库
+    init_cache_db()
+
+    print("=" * 50)
+    print("旅行攻略生成器 - 后端服务启动 v2.0")
+    print(f"地址: http://{SERVER_HOST}:{SERVER_PORT}")
+    print(f"前端: {CORS_ORIGINS[0] if CORS_ORIGINS else 'N/A'}")
+    print(f"搜索超时: {SEARCH_TIMEOUT}s/次, 总超时: {TOTAL_SEARCH_TIMEOUT}s")
+    print(f"缓存: SQLite ({CACHE_DB_PATH}), 有效期 {CACHE_EXPIRE_DAYS} 天")
+    print(f"限流: {RATE_LIMIT_MAX} 次/{RATE_LIMIT_WINDOW}s")
+    print(f"请求大小限制: {MAX_CONTENT_LENGTH // 1024}KB")
+    print("=" * 50)
+    app.run(host=SERVER_HOST, port=SERVER_PORT, debug=DEBUG_MODE)

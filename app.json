@@ -1,0 +1,52 @@
+/* components/season-picker/season-picker.wxss */
+
+.season-picker {
+  display: flex;
+  justify-content: space-between;
+  padding: 10rpx 0;
+}
+
+.season-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12rpx;
+}
+
+.season-item:active {
+  transform: scale(0.95);
+}
+
+.season-circle {
+  width: 110rpx;
+  height: 110rpx;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 3rpx solid #e5e7eb;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.3s ease;
+}
+
+.season-item.active .season-circle {
+  background: linear-gradient(135deg, #1e6f5c, #2a9d6e);
+  border-color: #1e6f5c;
+  box-shadow: 0 6rpx 20rpx rgba(30, 111, 92, 0.3);
+  transform: scale(1.05);
+}
+
+.season-icon {
+  font-size: 44rpx;
+}
+
+.season-label {
+  font-size: 24rpx;
+  color: #6b7280;
+  font-weight: 500;
+}
+
+.season-item.active .season-label {
+  color: #1e6f5c;
+  font-weight: 600;
+}

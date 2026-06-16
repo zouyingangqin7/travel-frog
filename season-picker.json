@@ -1,0 +1,26 @@
+// components/budget-picker/budget-picker.js
+Component({
+  properties: {
+    // 当前选中的预算档次
+    value: {
+      type: String,
+      value: 'comfort'
+    }
+  },
+
+  data: {
+    options: [
+      { key: 'economy', label: '经济型', icon: '💰', desc: '省着花' },
+      { key: 'comfort', label: '舒适型', icon: '🏠', desc: '住好吃好' },
+      { key: 'luxury', label: '轻奢型', icon: '💎', desc: '品质体验' }
+    ]
+  },
+
+  methods: {
+    onSelect(e) {
+      const key = e.currentTarget.dataset.key;
+      this.setData({ value: key });
+      this.triggerEvent('change', { value: key });
+    }
+  }
+});

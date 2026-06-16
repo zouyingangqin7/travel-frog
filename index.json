@@ -1,0 +1,14 @@
+<!--components/dest-card/dest-card.wxml-->
+<view class="dest-card" bind:tap="onTap" style="--gradient-from: {{gradientFrom}}; --gradient-to: {{gradientTo}};">
+  <view class="card-bg">
+    <view class="card-icon">{{icon}}</view>
+    <view class="card-content">
+      <view class="card-name">{{name}}</view>
+      <view class="card-desc">{{desc}}</view>
+    </view>
+    <view class="card-days">
+      <text class="days-num">{{days}}</text>
+      <text class="days-unit">天</text>
+    </view>
+  </view>
+</view>

@@ -1,0 +1,22 @@
+// app.js - 小程序入口
+App({
+  globalData: {
+    // 后端API地址，需要替换为实际部署的HTTPS地址
+    // 微信小程序要求必须HTTPS且在后台配置域名白名单
+    apiBase: '',
+    userInfo: null
+  },
+
+  onLaunch() {
+    // 检查登录状态
+    const userInfo = wx.getStorageSync('userInfo');
+    if (userInfo) {
+      this.globalData.userInfo = userInfo;
+    }
+    // 检查历史记录是否存在
+    const history = wx.getStorageSync('guideHistory');
+    if (!history) {
+      wx.setStorageSync('guideHistory', []);
+    }
+  }
+});
